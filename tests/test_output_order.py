@@ -74,6 +74,35 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertTrue(original.startswith("original\n"), original)
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
+    def test_name_path_and_repeated_options_match_original(self):
+        self.start_server()
+        name = "한 글" + "x" * 248
+        self.assertEqual(len(os.fsencode(name)), 255)
+        (self.root / name).write_text("original\n")
+        cases = ((name, ("-r", "-s", "-r", "-d", "-t", "-t"), 0),
+                 (name, ("-rw", "-d", "-rw", "-t", "-s", "-t"), 0),
+                 (name + "y", ("-r",), 1),
+                 (integration.sample_path(4095), ("-r",), 0),
+                 (integration.sample_path(4096), ("-r",), 1))
+        for target, options, status in cases:
+            with self.subTest(length=len(os.fsencode(target)), options=options):
+                outputs = []
+                for binary in (self.original_client(), integration.CLIENT):
+                    result = subprocess.run([binary, target, *options], cwd=self.root,
+                                            env=dict(self.env, LC_ALL="C"), input="no\n",
+                                            text=True, capture_output=True, timeout=12)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status == 0:
+                        self.assertTrue(result.stdout.startswith("original\n"))
+                        self.assertEqual(result.stderr, "")
+                    else:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("lstat() error", result.stderr)
+                    outputs.append((self.normalize_times(result.stdout), result.stderr))
+                self.assertEqual(outputs[1], outputs[0])
+        self.assertEqual((self.root / name).read_text(), "original\n")
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+
     def test_cancel_order_matches_original_for_pipe_and_file(self):
         self.start_server()
         for destination in ("pipe", "file"):

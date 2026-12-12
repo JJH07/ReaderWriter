@@ -62,13 +62,13 @@ static int parse(int argc, char **argv)
                 goto invalid;
             directory = argv[i];
             bitset |= BIT_p;
+            int count = snprintf(logPath, sizeof(logPath), "./%s/ssu_log.txt", directory);
+            if (count < 0 || (size_t)count >= sizeof(logPath))
+                goto invalid;
             if (mkdir(directory, 0777) < 0 && errno != EEXIST) {
                 perror("mkdir");
                 return -1;
             }
-            int count = snprintf(logPath, sizeof(logPath), "./%s/ssu_log.txt", directory);
-            if (count < 0 || (size_t)count >= sizeof(logPath))
-                goto invalid;
         } else {
             goto invalid;
         }

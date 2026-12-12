@@ -52,6 +52,11 @@ def latest_daemon_pid(records):
     return int(pids[-1]) if pids else None
 
 
+def sample_path(length):
+    # Pad one separator so only the total path length changes.
+    return "." + "/" * (length - 1 - len("sample.txt")) + "sample.txt"
+
+
 class OriginalContractTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rw-contract-")
@@ -121,14 +126,14 @@ class OriginalContractTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Timed out waiting for test condition")
 
-    def start_server(self, *options, executable=SERVER):
+    def start_server(self, *options, executable=SERVER, target="sample.txt"):
         directory = self.root
         if "-p" in options:
             directory /= options[options.index("-p") + 1]
         self.log = directory / "ssu_log.txt"
         # The daemon appends to an existing log. Only this launch can prove readiness.
         offset = self.log.stat().st_size if self.log.exists() else 0
-        result = subprocess.run([executable, "sample.txt", *options], cwd=self.root,
+        result = subprocess.run([executable, target, *options], cwd=self.root,
                                 env=self.env, text=True, capture_output=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "Daemon Process Initialization\n")
@@ -418,6 +423,39 @@ class OriginalContractTests(unittest.TestCase):
         self.start_server("-n", "1025")
         self.assertIn("Initialized with Default Value : 1025\n", self.log.read_text())
 
+    def assert_invalid_daemon_options(self, *options):
+        result = subprocess.run([SERVER, "sample.txt", *options], cwd=self.root,
+                                env=dict(self.env, LC_ALL="C"), capture_output=True,
+                                text=True, timeout=8)
+        if result.returncode == 0:
+            self.daemon = self.find_test_daemon()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "Invalid Daemon Option\n: Invalid argument\n")
+        self.assertFalse((self.root / "tmp").exists())
+        self.assertFalse((self.root / "ssu_log.txt").exists())
+
+    def test_queue_size_argument_boundaries(self):
+        # The last valid -n wins. Parse INT_MAX without allocating that queue.
+        for invalid in ("", "-1", "1x", "2147483648", "9" * 80):
+            with self.subTest(value=invalid):
+                self.assert_invalid_daemon_options("-n", invalid, "-n", "1")
+        self.start_server("-n", "2147483647", "-n", "+001")
+        self.assertIn("Initialized with Default Value : 1\n", self.log.read_text())
+
+    def test_log_directory_byte_limit_before_creation(self):
+        # "./" + DIR + "/ssu_log.txt" + NUL must fit into 512 bytes.
+        prefix = "a" * 200 + "/" + "b" * 200
+        (self.root / prefix).mkdir(parents=True)
+        accepted = prefix + "/" + "한" * 31 + "ab"
+        rejected = accepted + "c"
+        self.assertEqual(len(os.fsencode(accepted)), 497)
+        self.assertEqual(len(os.fsencode(rejected)), 498)
+        self.assert_invalid_daemon_options("-p", rejected)
+        self.assertFalse((self.root / rejected).exists(), "Rejected -p created a directory")
+        self.start_server("-p", accepted)
+        self.assertTrue((self.root / accepted / "ssu_log.txt").is_file())
+
     def test_cancel_keeps_literal_temp_file_and_exact_prompt(self):
         self.start_server()
         literal = self.root / "tempXXXXXX"
@@ -586,6 +624,49 @@ class OriginalContractTests(unittest.TestCase):
         result = self.run_client("-w", target="other")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Can't Manage File(other) : Incorrect ofm filename\n", result.stdout)
+
+    def test_edit_paths_differing_after_256_bytes(self):
+        (self.root / "d").mkdir()
+        prefix = "d/한 글" + "x" * 247
+        self.assertEqual(len(os.fsencode(prefix)), 256)
+        name, other = prefix + "a", prefix + "b"
+        managed = self.root / name
+        managed.write_text("original\n")
+        untouched = self.root / other
+        untouched.write_text("keep\n")
+        self.start_server(target=name)
+        for mode, label in (("-w", "first"), ("-rw", "second")):
+            with self.subTest(mode=mode):
+                refused = self.run_client(mode, target=other, input="yes\n")
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(f"Can't Manage File({other}) : Incorrect ofm filename\n", refused.stdout)
+                self.assertEqual(untouched.read_text(), "keep\n")
+                os.utime(managed, (946684800, 946684800))
+                edited = self.run_client(mode, "-d", "-s", "-t", target=name, input="yes\n",
+                                         env=dict(self.env, CASE_LABEL=label))
+                self.assertEqual(edited.returncode, 0, edited.stdout + edited.stderr)
+                self.assertIn(f"> {label}\n", edited.stdout)
+        self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == 2)
+        self.assertEqual(self.target.read_text(), "original\n")
+        self.assertEqual(managed.read_text(), "original\nfirst\nsecond\n")
+        self.assertEqual(self.log.read_text().count(f"Requested Filename : {name}\n"), 2)
+        self.assertNotIn(other, self.log.read_text())
+        self.assertFalse(list(self.root.glob("temp??????")))
+
+    def test_maximum_fifo_path_does_not_block_next_edit(self):
+        self.start_server()
+        # Same file, different spelling. The -rw request includes a final NUL.
+        alias = sample_path(4095)
+        self.assertEqual(len(os.fsencode(alias)), 4095)
+        for mode in ("-w", "-rw"):
+            with self.subTest(mode=mode):
+                result = self.run_client(mode, target=alias, input="yes\n")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"Can't Manage File({alias}) : Incorrect ofm filename\n", result.stdout)
+        self.assertEqual(self.target.read_text(), "original\n")
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+        self.finish(self.spawn_client("after"))
+        self.assertEqual(self.target.read_text(), "original\nafter\n")
 
     def test_queue_full_waits_and_eventually_progresses(self):
         self.start_server("-n", "1")
