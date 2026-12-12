@@ -127,6 +127,16 @@ static void next_owner(void)
     }
 }
 
+static int flush_log(void)
+{
+    /* Line-buffered writes can fail before fflush. Don't let the error
+     * indicator from one record suppress later successful backups. */
+    if (fflush(stdout) == 0 && !ferror(stdout))
+        return 0;
+    clearerr(stdout);
+    return -1;
+}
+
 static void copy_log(void)
 {
     /* Keep room for the longer backup basename for every accepted logPath. */
@@ -146,7 +156,6 @@ static void copy_log(void)
                          value.tm_mday, value.tm_hour, value.tm_min, value.tm_sec);
     if (count < 0 || (size_t)count >= sizeof(newLog))
         return;
-    fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         execl("/bin/cp", "cp", logPath, newLog, (char *)NULL);
@@ -161,8 +170,7 @@ static void completed(pid_t pid)
     if (bitset & BIT_t)
         timestamp();
     printf("Finished Process ID : %d\n", pid);
-    fflush(stdout);
-    if (bitset & BIT_l)
+    if (flush_log() == 0 && (bitset & BIT_l))
         copy_log();
     owner = 0;
     next_owner();
@@ -276,7 +284,7 @@ static void serve(const sigset_t *signals)
                                 printf("User : %s, UID : %d, GID : %d\n", data->pw_name,
                                        data->pw_uid, data->pw_gid);
                         }
-                        fflush(stdout);
+                        flush_log();
                         if (owner == 0) {
                             if (kill(pending.si_pid, SIGUSR1) == 0)
                                 owner = pending.si_pid;
@@ -359,6 +367,9 @@ static int ssu_daemon_init(void)
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
+    /* A log file size limit must fail the write, not kill the queue. */
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
+        _exit(1);
     for (int fd = 0; fd < getdtablesize(); ++fd)
         if (fd != ready[1])
             close(fd);
@@ -385,7 +396,7 @@ static int ssu_daemon_init(void)
         timestamp();
     printf("<<Daemon Process Initialized with pid : %d>>\n", getpid());
     printf("Initialized with Default Value : %d\n", queuesize);
-    if (fflush(stdout) == EOF || ferror(stdout))
+    if (flush_log() < 0)
         _exit(1);
     if (write(ready[1], "1", 1) != 1)
         _exit(1);

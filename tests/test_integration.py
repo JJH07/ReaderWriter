@@ -96,7 +96,8 @@ class OriginalContractTests(unittest.TestCase):
         try:
             value = Path(f"/proc/{pid}/stat").read_text()
             return value.rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # /proc can report ESRCH if the process disappears after open().
             return False
 
     def find_test_daemon(self):
@@ -478,6 +479,90 @@ class OriginalContractTests(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")
         self.assertIn("Finished Process ID", backups[0].read_text())
+
+    @contextmanager
+    def limit_log_growth(self):
+        import resource
+        # Change only this live daemon's soft limit. The clients and Vim
+        # can still save, and no filesystem needs to run out of space.
+        limits = resource.prlimit(self.daemon, resource.RLIMIT_FSIZE)
+        resource.prlimit(self.daemon, resource.RLIMIT_FSIZE, (self.log.stat().st_size, limits[1]))
+        try:
+            yield
+        finally:
+            if self.process_alive(self.daemon):
+                resource.prlimit(self.daemon, resource.RLIMIT_FSIZE, limits)
+
+    def wait_for_edit_after_log_error(self, label):
+        self.wait_for(lambda: self.started(label) or not self.process_alive(self.daemon))
+        self.assertTrue(self.process_alive(self.daemon), "Daemon exited on a runtime log write")
+        self.assertTrue(self.started(label))
+
+    def check_recovered_backup(self, client, label, contents):
+        self.release(label)
+        self.finish(client)
+        self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
+        self.assertEqual(self.target.read_text(), contents)
+        self.assertFalse(list(self.root.glob("temp??????")))
+        self.wait_for(lambda: len(list(self.log.parent.iterdir())) > 1)
+        backups = [p for p in self.log.parent.iterdir() if p != self.log]
+        self.assertEqual(len(backups), 1)
+        self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")
+        self.wait_for(lambda: backups[0].read_bytes() == self.log.read_bytes())
+
+    def test_log_limit_on_request_recovers_before_completion(self):
+        self.start_server("-l", "-t", "-id", "-p", "logs")
+        before = self.log.read_bytes()
+        with self.limit_log_growth():
+            client = self.spawn_client("edited", True)
+            self.wait_for_edit_after_log_error("edited")
+            self.assertEqual(self.log.read_bytes(), before)
+        self.check_recovered_backup(client, "edited", "original\nedited\n")
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+
+    def queued_log_clients(self):
+        self.start_server("-l", "-t", "-p", "logs")
+        first = self.spawn_client("first", True, "-t", "-s", "-d")
+        self.wait_for(lambda: self.started("first"))
+        second = self.spawn_client("second", True)
+        self.wait_for(lambda: f"Requested Process ID : {second.pid}," in self.log.read_text())
+        self.assertFalse(self.started("second"))
+        return first, second
+
+    def test_log_limit_on_completion_releases_queued_editor(self):
+        first, second = self.queued_log_clients()
+        before = self.log.read_bytes()
+        with self.limit_log_growth():
+            self.release("first")
+            self.assertIn("1a2\n> first\n", self.finish(first))
+            self.wait_for_edit_after_log_error("second")
+            self.assertEqual(self.target.read_text(), "original\nfirst\n")
+            self.assertEqual(self.log.read_bytes(), before)
+            # A failed completion record must not produce a stale backup.
+            self.assertEqual(list(self.log.parent.iterdir()), [self.log])
+        self.check_recovered_backup(second, "second", "original\nfirst\nsecond\n")
+        self.assertNotIn(f"Finished Process ID : {first.pid}\n", self.log.read_text())
+
+    def test_backup_path_failure_releases_queued_editor(self):
+        first, second = self.queued_log_clients()
+        # The open log remains writable, but /bin/cp cannot resolve its path.
+        directory = self.log.parent
+        moved = directory.rename(self.root / "moved")
+        try:
+            self.release("first")
+            self.assertIn("1a2\n> first\n", self.finish(first))
+            self.wait_for_edit_after_log_error("second")
+            self.assertEqual(self.target.read_text(), "original\nfirst\n")
+            self.assertFalse(directory.exists())
+            log = moved / self.log.name
+            self.assertEqual(list(moved.iterdir()), [log])
+            self.assertIn(f"Finished Process ID : {first.pid}\n", log.read_text())
+        finally:
+            moved.rename(directory)
+        self.check_recovered_backup(second, "second", "original\nfirst\nsecond\n")
+        records = self.log.read_text()
+        self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
+                        records.index(f"Finished Process ID : {second.pid}\n"))
 
     def test_backup_in_longest_accepted_log_directory(self):
         # 497 directory bytes + './' + '/ssu_log.txt' + NUL fill 512 bytes.
