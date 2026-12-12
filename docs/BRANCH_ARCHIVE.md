@@ -1,6 +1,8 @@
 # 완료된 작업 브랜치 보관 기록
 
-2026-12-12에 `codex/*` 브랜치 25개의 마지막 커밋과 이력을 보관했습니다. 아래 번호는 [수정 내역](REVIEW_FIXES.md)의 후속 검토 번호입니다. 각 링크는 해당 브랜치의 보관 시점 커밋을 엽니다.
+2026-12-12에 완료된 `codex/*` 브랜치 25개의 마지막 커밋을 [GitHub 태그](https://github.com/JJH07/ReaderWriter/tags)로 보관하고 해당 브랜치를 삭제했습니다. 정리 직후 원격 브랜치는 `master` 하나였으며, 보관 태그 25개가 모두 기존 브랜치와 같은 커밋을 가리키는지 확인했습니다.
+
+아래 번호는 [수정 내역](REVIEW_FIXES.md)의 후속 검토 번호입니다. 각 링크는 해당 브랜치의 보관 시점 커밋을 엽니다.
 
 | 작업 | 수정·검증 브랜치 | 수정 전 재현 브랜치 |
 | --- | --- | --- |
@@ -24,13 +26,13 @@
 
 일부 수정은 검증 후 별도 커밋으로 `master`에 반영했습니다. `-baseline` 브랜치는 수정 전 오류를 재현할 때 사용했고, 초기 정비에는 이후 철회한 변경도 포함되어 있습니다. 현재 실행 방법과 입출력 명세는 [README](../README.md)를 참고하세요.
 
-## 백업에서 복원하기
+## 브랜치 복원하기
 
-보관 태그 이름은 `archive/2026-12-12/` 뒤에 표의 브랜치 이름을 붙인 값입니다. 로컬 백업 파일 `readerwriter-branches-2026-12-12.bundle`에서 25개 태그를 빈 저장소로 복원해 모두 원래 커밋과 일치하는지 확인했습니다.
-
-다음은 백업 파일이 저장소의 상위 디렉터리에 있을 때 중복 데몬 검증 브랜치를 복원하는 예입니다. 로컬에 보관 태그가 이미 있으면 마지막 명령만 실행하면 됩니다.
+태그 이름은 `archive/2026-12-12/` 뒤에 표의 브랜치 이름을 붙인 값입니다. 예를 들어 이 저장소를 복제한 뒤 다음 명령을 실행하면 중복 데몬 검증 브랜치를 로컬에 복원할 수 있습니다.
 
 ```sh
-git fetch ../readerwriter-branches-2026-12-12.bundle 'refs/tags/archive/2026-12-12/*:refs/tags/archive/2026-12-12/*'
+git fetch origin tag archive/2026-12-12/codex/duplicate-daemon-coverage
 git switch -c codex/duplicate-daemon-coverage archive/2026-12-12/codex/duplicate-daemon-coverage
 ```
+
+별도 백업 파일 `readerwriter-branches-2026-12-12.bundle`이 있으면 첫 명령의 `origin`을 해당 파일 경로로 바꿔도 됩니다. 이 파일에서 25개 태그를 모두 복원해 원래 커밋과 대조했습니다.
