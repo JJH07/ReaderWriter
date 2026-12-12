@@ -2,11 +2,11 @@
 
 ## 후속 검토 결과
 
-1~10번의 오류 수정과 11~15번의 검증 보강을 완료했습니다. 큐가 가득 찼을 때 다른 파일명 요청을 거부하는 시점은 [2번 수정](https://github.com/JJH07/ReaderWriter/commit/b82eea611e72ca6a48483c8c97d42c9b50caed89)에서, 리다이렉션 출력 순서는 [3번 수정](https://github.com/JJH07/ReaderWriter/commit/66565aeb6853df5291e71fc81cc1bc32e3e9db10)에서 원본 동작으로 복원했습니다.
+1~10번의 오류 수정과 11~15번의 검증 보강을 완료했습니다. 16번에서는 데몬 재시작 시 이전 PID를 참조하던 테스트와 종료 안내를 수정했습니다.
 
-15번까지 반영한 [`c05518e`](https://github.com/JJH07/ReaderWriter/commit/c05518e83bd0abfe655b057f76d918748f711585)의 [CI 검증](https://github.com/JJH07/ReaderWriter/actions/runs/43834786122)에서 GCC, Clang, GCC + ASan/UBSan 각각 41개 테스트가 통과했습니다. 아래에는 각 작업 당시의 검증 범위와 한계를 기록했습니다.
+16번 [수정 후 검증](https://github.com/JJH07/ReaderWriter/actions/runs/48940335867)에서 GCC, Clang, GCC + ASan/UBSan 각각 42개 테스트가 통과했습니다. 아래에는 각 작업 당시의 검증 범위와 한계를 기록했습니다.
 
-수정 전 재현과 수정 후 검증에 사용한 커밋은 [브랜치 보관 기록](BRANCH_ARCHIVE.md)에서 항목별로 확인할 수 있습니다.
+큐가 가득 찼을 때 다른 파일명 요청을 거부하는 시점은 [2번 수정](https://github.com/JJH07/ReaderWriter/commit/b82eea611e72ca6a48483c8c97d42c9b50caed89)에서, 리다이렉션 출력 순서는 [3번 수정](https://github.com/JJH07/ReaderWriter/commit/66565aeb6853df5291e71fc81cc1bc32e3e9db10)에서 원본 동작으로 복원했습니다. 1~15번의 재현·검증 커밋은 [브랜치 보관 기록](BRANCH_ARCHIVE.md)에서 확인할 수 있습니다.
 
 ## 호환성 기준
 
@@ -187,3 +187,11 @@ Vim이 정상 저장한 뒤 실제 `/usr/bin/diff`가 비교 오류로 종료하
 이후 새 요청을 하나 더 보내 기존 데몬이 계속 요청을 받는지 확인하고, 대기 중인 첫 편집을 완료시켜 세 요청의 최종 파일 내용과 완료 로그 순서를 검사합니다. 로그에는 초기화 성공 기록이 한 번만 남아야 합니다. 이 검사는 같은 작업 디렉터리와 유지된 FIFO에 대한 중복 시작 경로이며, 서로 다른 디렉터리의 다중 데몬 선택이나 FIFO 경로를 외부에서 교체하는 모든 경쟁 조건을 다루지는 않습니다.
 
 2026-11-16 [검증 실행](https://github.com/JJH07/ReaderWriter/actions/runs/43834225453)에서 기존 40개와 새 검사 1개를 합한 41개 테스트가 GCC·Clang·GCC + ASan/UBSan 모두 통과했습니다. 검사한 경로에서 새 제품 결함은 재현되지 않아 테스트와 검증 문서만 추가했습니다. `ssu_ofm.c`, `ssu_vim.c`, `Makefile`은 이전 커밋과 동일하며 기존 입출력·기능·필수 파일 세 개를 유지합니다. 원본 클라이언트 출력 비교와 세 파일만 복사한 빌드 검사도 통과했습니다.
+
+## 후속 검토 16번 — 재시작한 데몬의 PID 확인
+
+데몬은 기존 로그에 시작 기록을 덧붙입니다. 이전 README와 테스트는 첫 기록의 PID를 사용해 같은 로그로 재시작하면 이미 종료된 데몬을 가리켰습니다. [데몬 종료 안내](../README.md#데몬-종료)에 가장 최근의 초기화 기록과 실행 중인 프로세스의 이름·상태·작업 디렉터리를 대조하는 절차를 추가했습니다.
+
+테스트의 `start_server`는 실행 직전의 로그 크기를 기준으로 새로 추가된 부분에서만 PID와 준비 완료 문구를 찾습니다. 재시작 검사에서는 `/proc`에서 테스트 디렉터리의 `ssu_ofm`을 따로 찾아 PID가 일치하는지 확인합니다. 데몬과 클라이언트의 동작, 로그 형식, 필수 파일 세 개는 그대로입니다.
+
+2026-12-12 [수정 전 재현](https://github.com/JJH07/ReaderWriter/actions/runs/48940088171)에서는 세 구성 모두 새 검사만 이전 PID를 선택해 실패했습니다. [수정 후 검증](https://github.com/JJH07/ReaderWriter/actions/runs/48940335867)에서는 기존 41개와 새 검사 1개가 모두 통과했습니다. 첫 데몬이 종료된 뒤 같은 로그로 재시작하는 경우를 검사했습니다.

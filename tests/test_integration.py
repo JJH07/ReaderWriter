@@ -13,6 +13,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = str(ROOT / "ssu_ofm")
 CLIENT = str(ROOT / "ssu_vim")
+DAEMON_START = re.compile(
+    r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
+    r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
 
 VIMRC = r'''
 set nocompatible noswapfile noundofile nobackup nowritebackup
@@ -41,6 +44,11 @@ function! TestEdit()
 endfunction
 autocmd VimEnter * call TestEdit()
 '''
+
+
+def latest_daemon_pid(records):
+    pids = DAEMON_START.findall(records)
+    return int(pids[-1]) if pids else None
 
 
 class OriginalContractTests(unittest.TestCase):
@@ -90,6 +98,19 @@ class OriginalContractTests(unittest.TestCase):
         except FileNotFoundError:
             return False
 
+    def find_test_daemon(self):
+        # Identify this fixture's daemon independently of the log under test.
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if (entry / "comm").read_text().strip() == "ssu_ofm" and \
+                        os.readlink(entry / "cwd") == str(self.root):
+                    return int(entry.name)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        return None
+
     def wait_for(self, predicate, timeout=8):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -99,18 +120,24 @@ class OriginalContractTests(unittest.TestCase):
         self.fail("Timed out waiting for test condition")
 
     def start_server(self, *options, executable=SERVER):
-        result = subprocess.run([executable, "sample.txt", *options], cwd=self.root,
-                                env=self.env, text=True, capture_output=True, timeout=8)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "Daemon Process Initialization\n")
         directory = self.root
         if "-p" in options:
             directory /= options[options.index("-p") + 1]
         self.log = directory / "ssu_log.txt"
+        # The daemon appends to an existing log. Only this launch can prove readiness.
+        offset = self.log.stat().st_size if self.log.exists() else 0
+        result = subprocess.run([executable, "sample.txt", *options], cwd=self.root,
+                                env=self.env, text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Daemon Process Initialization\n")
         self.assertTrue(self.log.exists(), "Daemon did not create its log")
-        self.assertIn("Initialized with Default", self.log.read_text(),
+        with self.log.open("rb") as stream:
+            stream.seek(offset)
+            startup = stream.read().decode()
+        self.daemon = latest_daemon_pid(startup)
+        self.assertIsNotNone(self.daemon, "No new daemon PID in the startup log")
+        self.assertIn("Initialized with Default", startup,
                       "Daemon returned ready before flushing startup log")
-        self.daemon = int(re.search(r"pid : (\d+)>>", self.log.read_text())[1])
 
     def run_client(self, *options, input=None, target="sample.txt", env=None):
         result = subprocess.run([CLIENT, target, *options], cwd=self.root,
@@ -248,6 +275,34 @@ class OriginalContractTests(unittest.TestCase):
         self.assertIn("Initialized with Default Value : 16\n", self.log.read_text())
         self.assertFalse(list((self.root / "tmp").glob("*.sock*")))
 
+    def test_restart_uses_pid_from_new_log_entries(self):
+        self.start_server("-p", "logs")
+        first = self.daemon
+        previous = self.log.read_text()
+        os.kill(first, signal.SIGTERM)
+        self.wait_for(lambda: not self.process_alive(first))
+        self.daemon = None
+
+        try:
+            self.start_server("-p", "logs", "-t")
+            selected = self.daemon
+        finally:
+            # Even if the helper selects the old PID, clean up the live daemon.
+            self.daemon = self.find_test_daemon()
+        self.assertIsNotNone(self.daemon)
+        self.assertNotEqual(self.daemon, first)
+        self.assertEqual(selected, self.daemon, "Selected a stale daemon PID after restart")
+        records = self.log.read_text()
+        self.assertTrue(records.startswith(previous))
+        self.assertIn(f"<<Daemon Process Initialized with pid : {self.daemon}>>\n",
+                      records[len(previous):])
+        client = self.spawn_client("restarted")
+        self.finish(client)
+        self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
+        self.assertIn(f"Requested Process ID : {client.pid}, Requested Filename : sample.txt\n",
+                      self.log.read_text()[len(previous):])
+        self.assertEqual(self.target.read_text(), "original\nrestarted\n")
+
     def test_duplicate_daemon_does_not_disrupt_active_and_queued_edits(self):
         self.start_server()
         first = self.spawn_client("first", True)
@@ -289,7 +344,7 @@ class OriginalContractTests(unittest.TestCase):
         finally:
             # Also clean up an incorrectly started duplicate if this guard
             # regresses. Only PIDs recorded in this test's own log are used.
-            for pid in set(map(int, re.findall(r"pid : (\d+)>>", self.log.read_text()))):
+            for pid in set(map(int, DAEMON_START.findall(self.log.read_text()))):
                 if pid != self.daemon:
                     try:
                         os.kill(pid, signal.SIGTERM)
@@ -309,7 +364,8 @@ class OriginalContractTests(unittest.TestCase):
         # leaves a live daemon even though its launcher reports failure.
         self.log = self.root / "ssu_log.txt"
         self.wait_for(lambda: self.log.exists() and "Initialized with Default" in self.log.read_text())
-        self.daemon = int(re.search(r"pid : (\d+)>>", self.log.read_text())[1])
+        self.daemon = latest_daemon_pid(self.log.read_text())
+        self.assertIsNotNone(self.daemon)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout, "Daemon Process Initialization\n")
         self.assertTrue(self.process_alive(self.daemon))
@@ -324,7 +380,8 @@ class OriginalContractTests(unittest.TestCase):
                                 preexec_fn=lambda: os.close(1))
         self.log = self.root / "ssu_log.txt"
         self.wait_for(lambda: self.log.exists() and "Initialized with Default" in self.log.read_text())
-        self.daemon = int(re.search(r"pid : (\d+)>>", self.log.read_text())[1])
+        self.daemon = latest_daemon_pid(self.log.read_text())
+        self.assertIsNotNone(self.daemon)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
@@ -340,16 +397,7 @@ class OriginalContractTests(unittest.TestCase):
                                 env=self.env, capture_output=True, text=True, timeout=8)
         # The unfixed daemon remains alive without a readable startup log.
         # Find only this test's daemon so tearDown can clean it on failure.
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                if (entry / "comm").read_text().strip() == "ssu_ofm" and \
-                        os.readlink(entry / "cwd") == str(self.root):
-                    self.daemon = int(entry.name)
-                    break
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue
+        self.daemon = self.find_test_daemon()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "Daemon Process Initialization\n")
         self.assertEqual(result.stderr, "ssu_daemon_init failed\n")
@@ -931,9 +979,7 @@ static int swapped_lstat(const char *path, struct stat *info)
         # pre-fix reproduction is cleaned up by tearDown as well.
         self.log = self.root / "ssu_log.txt"
         records = self.log.read_text()
-        started = re.search(r"pid : (\d+)>>", records)
-        if started:
-            self.daemon = int(started[1])
+        self.daemon = latest_daemon_pid(records)
         replacement = self.root / "tmp" / "fifo"
         self.assertTrue(stat.S_ISREG(replacement.stat().st_mode))
         self.assertEqual(replacement.read_text(), "keep\n")
