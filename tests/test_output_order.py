@@ -1,5 +1,6 @@
 """Compare stdio ordering with the unmodified, pinned original client."""
 import errno
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -19,6 +20,10 @@ class OutputOrderTests(unittest.TestCase):
     setUp = integration.OriginalContractTests.setUp
     tearDown = integration.OriginalContractTests.tearDown
     start_server = integration.OriginalContractTests.start_server
+    spawn_client = integration.OriginalContractTests.spawn_client
+    started = integration.OriginalContractTests.started
+    release = integration.OriginalContractTests.release
+    finish = integration.OriginalContractTests.finish
     wait_for = integration.OriginalContractTests.wait_for
     process_alive = staticmethod(integration.OriginalContractTests.process_alive)
 
@@ -76,18 +81,19 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertTrue(original.startswith("original\n"), original)
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
-    def terminal_output(self, binary, mode):
+    def terminal_output(self, binary, mode, *, options=("-t",), answer=b"no\n",
+                        env=None, on_wait=None):
         master, slave = pty.openpty()
         try:
-            process = subprocess.Popen([binary, "sample.txt", mode, "-t"], cwd=self.root,
-                                       env=self.env, stdin=slave, stdout=slave,
+            process = subprocess.Popen([binary, "sample.txt", mode, *options], cwd=self.root,
+                                       env=env or self.env, stdin=slave, stdout=slave,
                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
             self.clients.append(process)
         finally:
             os.close(slave)
         output = b""
         answered = False
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + (15 if on_wait else 8)
         try:
             while time.monotonic() < deadline:
                 ready, _, _ = select.select([master], [], [], 0.1)
@@ -105,10 +111,14 @@ class OutputOrderTests(unittest.TestCase):
                     break
                 output += chunk
                 if mode == "-rw" and not answered and b"(yes/no) : " in output:
-                    os.write(master, b"no\n")
+                    os.write(master, answer)
                     answered = True
+                if on_wait and re.search(rb"Waiting for Token\.\.\.sample\.txt\[[^\r\n]+\]\r?\n", output):
+                    on_wait(process.pid)
+                    on_wait = None
             if mode == "-rw":
                 self.assertTrue(answered, "Confirmation must be visible before typing the answer")
+            self.assertIsNone(on_wait, "The queued client did not print its wait message")
             _, stderr = process.communicate(timeout=3)
             self.assertEqual(process.returncode, 0, stderr)
             self.assertEqual(stderr, "")
@@ -125,8 +135,7 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertTrue(original.startswith("##[Modification Time]##\n"), original)
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
-    def test_editor_and_diff_order_match_original_for_pipe_and_file(self):
-        self.start_server()
+    def editing_environment(self):
         # Give the original's first-PID-only lookup this test's real daemon,
         # excluding zombies left by earlier tests; the C source is unchanged.
         bindir = self.root / "lookup"
@@ -134,7 +143,11 @@ class OutputOrderTests(unittest.TestCase):
         lookup = bindir / "ps"
         lookup.write_text(f"#!/bin/sh\nprintf 'PID TTY TIME CMD\\n{self.daemon} ? 00:00:00 ssu_ofm\\n'\n")
         lookup.chmod(0o755)
-        environment = dict(self.env, PATH=str(bindir) + os.pathsep + self.env["PATH"])
+        return dict(self.env, PATH=str(bindir) + os.pathsep + self.env["PATH"])
+
+    def test_editor_and_diff_order_match_original_for_pipe_and_file(self):
+        self.start_server()
+        environment = self.editing_environment()
         # Vim's own file message uses the inherited stdout descriptor. Opening
         # /dev/stdout separately would distort offsets when stdout is a file.
         labels = {"editor": '"sample.txt"', "diff": "1a2\n> edited\n",
@@ -158,6 +171,63 @@ class OutputOrderTests(unittest.TestCase):
                         orders.append(sorted(labels, key=lambda key: output.index(labels[key])))
                     self.assertEqual(orders[0], ["editor", "diff", "time", "changed", "size", "compare"])
                     self.assertEqual(orders[1], orders[0])
+
+    def queued_report(self, binary, mode, label, environment):
+        for name in ("started-first", "gate-first", "started-" + label):
+            (self.root / name).unlink(missing_ok=True)
+        self.target.write_text("original\n")
+        os.utime(self.target, (946684800, 946684800))
+        completed = self.log.read_text().count("Finished Process ID")
+        first = self.spawn_client("first", True)
+        self.wait_for(lambda: self.started("first"))
+
+        def release_first(pid):
+            request = f"Requested Process ID : {pid}, Requested Filename : sample.txt\n"
+            self.wait_for(lambda: request in self.log.read_text())
+            self.assertIsNone(first.poll())
+            self.assertFalse(self.started(label))
+            self.assertEqual(self.target.read_text(), "original\n")
+            self.release("first")
+
+        with (self.root / "tmp/fifo").open("rb", buffering=0) as fifo:
+            # The original predates the request mutex. Keep the daemon from
+            # discarding its bytes between the FIFO write and SIGUSR1.
+            if binary != integration.CLIENT:
+                fcntl.flock(fifo, fcntl.LOCK_EX)
+            output = self.terminal_output(binary, mode, options=("-t", "-s", "-d"),
+                                          answer=b"yes\n", env=dict(environment, CASE_LABEL=label),
+                                          on_wait=release_first)
+        self.finish(first)
+        self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == completed + 2)
+        self.assertTrue(self.started(label))
+        self.assertEqual(self.target.read_text(), "original\nfirst\n" + ("" if label == "noop" else "second\n"))
+        self.assertFalse(list(self.root.glob("temp??????")))
+
+        # Compare the full prefix and final report, skipping repeated waits
+        # and the terminal control sequences from Vim between them.
+        prefix, wait, rest = self.normalize_times(output).partition("Waiting for Token...sample.txt[TIME]\n")
+        self.assertTrue(wait, output)
+        if mode == "-rw":
+            self.assertIn("original\n\nWould you like to modify 'sample.txt'? (yes/no) : yes\n", prefix)
+        _, heading, report = rest.rpartition("##[Modification Time]##\n")
+        self.assertTrue(heading, output)
+        return prefix, report
+
+    def test_queued_edit_report_matches_original(self):
+        self.start_server()
+        environment = self.editing_environment()
+        for mode in ("-w", "-rw"):
+            for label, size, diff in (("noop", 15, ""), ("second", 22, "2a3\n> second\n")):
+                with self.subTest(mode=mode, editor=label):
+                    original = self.queued_report(self.original_client(), mode, label, environment)
+                    current = self.queued_report(integration.CLIENT, mode, label, environment)
+                    self.assertEqual(current, original)
+                    # Time and size refer to the file before waiting. Only
+                    # diff uses the copy made after receiving permission.
+                    self.assertEqual(current[1], "There was modification.\n##[File Size]##\n"
+                                     "Before modification : 9(bytes)\n"
+                                     f"After modification : {size}(bytes)\n"
+                                     "##[Compare with Previous File]##\n" + diff)
 
 
 if __name__ == "__main__":
