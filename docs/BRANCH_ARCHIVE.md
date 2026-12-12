@@ -57,4 +57,3 @@ git switch -c codex/duplicate-daemon-coverage archive/2026-12-12/codex/duplicate
 ```sh
 git fetch origin tag archive/2026-12-12/codex/duplicate-daemon-coverage
 ```
-
