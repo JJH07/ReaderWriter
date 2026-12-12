@@ -35,6 +35,35 @@ static void timestamp(void)
                value.tm_mon + 1, value.tm_mday, value.tm_hour, value.tm_min, value.tm_sec);
 }
 
+/* Preserve mkdir diagnostics on rejected -p paths without creating anything.
+ * Never use this probe to authorize a subsequent mkdir. */
+static int probe_log_directory(const char *dir)
+{
+    char path[PATH_MAX];
+    size_t length = strlen(dir);
+    if (length >= sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    while (length > 1 && dir[length - 1] == '/')
+        --length;
+    memcpy(path, dir, length);
+    path[length] = '\0';
+
+    /* mkdir treats an existing final entry, even a dangling link, as EEXIST. */
+    struct stat info;
+    if (lstat(path, &info) == 0)
+        return 0;
+    if (errno != ENOENT)
+        return -1;
+
+    /* Distinguish a missing leaf from a missing or inaccessible parent. */
+    char *slash = strrchr(path, '/');
+    if (slash != NULL)
+        slash[1] = '\0';
+    return faccessat(AT_FDCWD, slash ? path : ".", W_OK | X_OK, AT_EACCESS);
+}
+
 static int parse(int argc, char **argv)
 {
     if (argc < 2)
@@ -63,12 +92,16 @@ static int parse(int argc, char **argv)
             directory = argv[i];
             bitset |= BIT_p;
             int count = snprintf(logPath, sizeof(logPath), "./%s/ssu_log.txt", directory);
-            if (count < 0 || (size_t)count >= sizeof(logPath))
+            if (count < 0)
                 goto invalid;
-            if (mkdir(directory, 0777) < 0 && errno != EEXIST) {
+            int too_long = (size_t)count >= sizeof(logPath);
+            int status = too_long ? probe_log_directory(directory) : mkdir(directory, 0777);
+            if (status < 0 && errno != EEXIST) {
                 perror("mkdir");
                 return -1;
             }
+            if (too_long)
+                goto invalid;
         } else {
             goto invalid;
         }

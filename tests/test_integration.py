@@ -456,6 +456,59 @@ class OriginalContractTests(unittest.TestCase):
         self.start_server("-p", accepted)
         self.assertTrue((self.root / accepted / "ssu_log.txt").is_file())
 
+    def test_log_directory_error_precedence_matches_pre20(self):
+        # The original daemon used an unbounded sprintf. The last version
+        # before review 20 checked the length, but only after calling mkdir.
+        revision = "53b32866223a21efa297669862b9f11c4267bf0d"
+        source = self.root / "before.c"
+        source.write_bytes(subprocess.check_output(
+            ["git", "show", revision + ":ssu_ofm.c"], cwd=ROOT, timeout=10))
+        previous = self.root / "before"
+        subprocess.run(["gcc", "-std=c11", str(source), "-o", str(previous)],
+                       check=True, timeout=20)
+
+        def rejected(binary, work, directory):
+            result = subprocess.run([binary, "sample.txt", "-p", directory], cwd=work,
+                                    env=dict(self.env, LC_ALL="C"), timeout=8,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse((work / "tmp").exists())
+            return result.stderr
+
+        # Separate roots: the earlier binary can leave an empty directory.
+        old = self.root / "old"
+        new = self.root / "new"
+        base = "a" * 200 + "/" + "b" * 200
+        for work in (old, new):
+            (work / base).mkdir(parents=True)
+            (work / base / "file").write_text("keep\n")
+            (work / base / "link").symlink_to("missing")
+            (work / base / "locked").mkdir(mode=0o555)
+        before = set(new.rglob("*"))
+        cases = []
+        for size in (497, 498):
+            for parent in ("missing", "file", "link"):
+                prefix = f"{base}/{parent}/"
+                cases.append((parent, prefix + "x" * (size - len(prefix))))
+            cases.append(("long component", "x" * size))
+        cases.append(("absent leaf", base + "/" + "x" * 96))
+        cases.append(("trailing slash", base + "/" + "y" * 95 + "/"))
+        cases.append(("existing file", base + "/" * 93 + "file"))
+        cases.append(("dangling link", base + "/" * 93 + "link"))
+        if not os.access(new / base / "locked", os.W_OK):
+            cases.append(("unwritable parent", base + "/locked/" + "x" * 89))
+        for kind, directory in cases:
+            with self.subTest(kind=kind, size=len(directory)):
+                expected = rejected(previous, old, directory)
+                self.assertEqual(rejected(SERVER, new, directory), expected)
+                self.assertEqual(set(new.rglob("*")), before)
+        self.assertEqual((new / base / "file").read_text(), "keep\n")
+        self.assertEqual(os.readlink(new / base / "link"), "missing")
+        # Successful control for the 497-byte case exercised above on SERVER.
+        (self.root / base).mkdir(parents=True)
+        self.start_server("-p", base + "/" + "한" * 31 + "ab", executable=str(previous))
+
     def test_cancel_keeps_literal_temp_file_and_exact_prompt(self):
         self.start_server()
         literal = self.root / "tempXXXXXX"
