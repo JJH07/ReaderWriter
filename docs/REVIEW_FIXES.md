@@ -1,12 +1,12 @@
 # 검토 후 수정 내역
 
-## 현재 정리 상태 (2026-12-12)
+## 후속 검토 결과
 
-아래 후속 리뷰 1~10번의 수정과 11~15번의 검증 보강은 완료했습니다. 과거 1·2번 기록에서 보류했던 큐의 잘못된 요청 거부와 리다이렉션 출력 순서는 각각 2·3번에서 처리했습니다. 이 문서에 기록된 항목 중 현재 사용자 지시를 기다리는 미완료 항목은 없습니다.
+1~10번의 오류 수정과 11~15번의 검증 보강을 완료했습니다. 큐가 가득 찼을 때 다른 파일명 요청을 거부하는 시점은 [2번 수정](https://github.com/JJH07/ReaderWriter/commit/b82eea611e72ca6a48483c8c97d42c9b50caed89)에서, 리다이렉션 출력 순서는 [3번 수정](https://github.com/JJH07/ReaderWriter/commit/66565aeb6853df5291e71fc81cc1bc32e3e9db10)에서 원본 동작으로 복원했습니다.
 
-정리 직전 `master`는 `c05518e83bd0abfe655b057f76d918748f711585`이며, 해당 [CI 검증](https://github.com/JJH07/ReaderWriter/actions/runs/43834786122)에서 GCC·Clang·GCC + ASan/UBSan의 각 41개 테스트가 통과했습니다. 아래 실행 결과와 제한 사항은 각 작업 당시의 검증 범위를 나타냅니다.
+15번까지 반영한 [`c05518e`](https://github.com/JJH07/ReaderWriter/commit/c05518e83bd0abfe655b057f76d918748f711585)의 [CI 검증](https://github.com/JJH07/ReaderWriter/actions/runs/43834786122)에서 GCC, Clang, GCC + ASan/UBSan 각각 41개 테스트가 통과했습니다. 아래에는 각 작업 당시의 검증 범위와 한계를 기록했습니다.
 
-완료된 작업 브랜치의 마지막 커밋과 원격 정리 진행 상태는 [브랜치 보관 기록](BRANCH_ARCHIVE.md)에 남겼습니다. 로컬 보관은 완료했으며 원격 태그 게시·브랜치 삭제에는 PC의 Git 로그인이 필요합니다. 이번 정리는 문서와 Git 참조만 대상으로 하며 제품 소스·Makefile·테스트·CI 설정은 변경하지 않습니다.
+수정 전 재현과 수정 후 검증에 사용한 커밋은 [브랜치 보관 기록](BRANCH_ARCHIVE.md)에서 항목별로 확인할 수 있습니다.
 
 ## 호환성 기준
 
