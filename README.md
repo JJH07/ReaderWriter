@@ -85,6 +85,7 @@ After modification : 16(bytes)
 ## 검토 자료
 
 - [수정 내역과 호환성 기준](docs/REVIEW_FIXES.md)
+- [완료된 작업 브랜치 보관 기록](docs/BRANCH_ARCHIVE.md)
 - [내부 처리 구조](docs/ARCHITECTURE.md)
 - [검증 방법과 범위](docs/TESTING.md)
 - [수정 규칙](CONTRIBUTING.md)
