@@ -1,4 +1,5 @@
 """Test the original CLI and FIFO/signals using the actual /usr/bin/vim."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -147,9 +148,9 @@ class OriginalContractTests(unittest.TestCase):
         self.assertNotIn("runtime error:", result.stderr)
         return result
 
-    def spawn_client(self, label, gate=False, *options):
-        environment = dict(self.env, CASE_LABEL=label, CASE_GATE="1" if gate else "0")
-        process = subprocess.Popen([CLIENT, "sample.txt", "-w", *options], cwd=self.root,
+    def spawn_client(self, label, gate=False, *options, executable=CLIENT, env=None):
+        environment = dict(env or self.env, CASE_LABEL=label, CASE_GATE="1" if gate else "0")
+        process = subprocess.Popen([executable, "sample.txt", "-w", *options], cwd=self.root,
                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, start_new_session=True)
         self.clients.append(process)
@@ -581,16 +582,32 @@ class OriginalContractTests(unittest.TestCase):
         self.finish(first)
         self.finish(second)
 
-    def test_waiting_client_exits_when_daemon_is_a_zombie(self):
+    @contextmanager
+    def adopted_server(self):
+        """Keep the daemon's PID until we explicitly reap it at context exit."""
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         previous = ctypes.c_int()
         # Linux PR_GET_CHILD_SUBREAPER=37, PR_SET_CHILD_SUBREAPER=36.
-        # Adopt this daemon so its zombie state is deterministic until waitpid.
         self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, ctypes.c_ulong(1), 0, 0, 0), 0)
         try:
             self.start_server()
+            yield
+        finally:
+            try:
+                if self.daemon is not None:
+                    try:
+                        os.kill(self.daemon, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(self.daemon, 0)
+                    self.daemon = None
+            finally:
+                self.assertEqual(libc.prctl(36, ctypes.c_ulong(previous.value), 0, 0, 0), 0)
+
+    def test_waiting_client_exits_when_daemon_is_a_zombie(self):
+        with self.adopted_server():
             self.spawn_client("first", True)
             self.wait_for(lambda: self.started("first"))
             waiting = self.spawn_client("waiting")
@@ -614,17 +631,76 @@ class OriginalContractTests(unittest.TestCase):
             self.assertFalse(self.started("waiting"))
             self.assertEqual(self.target.read_text(), "original\n")
             self.assertNotIn("Finished Process ID", self.log.read_text())
-        finally:
-            try:
-                if self.daemon is not None:
-                    try:
-                        os.kill(self.daemon, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    os.waitpid(self.daemon, 0)
-                    self.daemon = None
-            finally:
-                self.assertEqual(libc.prctl(36, ctypes.c_ulong(previous.value), 0, 0, 0), 0)
+
+    def test_restart_during_edit_keeps_vim_exclusive(self):
+        with self.adopted_server():
+            old_pid = self.daemon
+            first = self.spawn_client("first", True, "-t", "-s", "-d")
+            self.wait_for(lambda: self.started("first"))
+            waiting = self.spawn_client("waiting")
+            self.wait_for(lambda: f"Requested Process ID : {waiting.pid}," in self.log.read_text())
+            # Resume the old waiter only once a replacement daemon is live.
+            waiting.send_signal(signal.SIGSTOP)
+            state = Path(f"/proc/{waiting.pid}/stat")
+            self.wait_for(lambda: state.read_text().rsplit(")", 1)[1].split()[0] == "T")
+            previous = self.log.read_text()
+            os.kill(old_pid, signal.SIGTERM)
+            self.wait_for(lambda: not self.process_alive(old_pid))
+
+        self.start_server()
+        self.assertNotEqual(self.daemon, old_pid)
+        waiting.send_signal(signal.SIGCONT)
+        stdout, stderr = waiting.communicate(timeout=4)
+        self.assertEqual(waiting.returncode, 1, stdout + stderr)
+        self.assertEqual(stderr, "")
+        self.assertRegex(stdout, r"^(?:Waiting for Token\.\.\.sample\.txt\n)*$")
+        self.assertFalse(self.started("waiting"))
+
+        # The replacement can grant a token but the active Vim still holds
+        # the directory lock. Observe the blocked request before saving.
+        second = self.spawn_client("second", True, "-t", "-s", "-d")
+        blocked = re.compile(rf"->\s+FLOCK\s+ADVISORY\s+WRITE\s+{second.pid}\s")
+        self.wait_for(lambda: blocked.search(Path("/proc/locks").read_text()))
+        third = self.spawn_client("third")
+        self.wait_for(lambda: f"Requested Process ID : {third.pid}," in self.log.read_text())
+        self.assertFalse(self.started("second"))
+        self.assertFalse(self.started("third"))
+        self.assertNotIn("Finished Process ID", self.log.read_text())
+        self.assertEqual(self.target.read_text(), "original\n")
+
+        self.release("first")
+        first_output = self.finish(first)
+        self.assertIn("1a2\n> first\n", first_output)
+        self.wait_for(lambda: self.started("second"))
+        self.assertFalse(self.started("third"))
+        self.assertEqual(self.target.read_text(), "original\nfirst\n")
+        self.assertNotIn("Finished Process ID", self.log.read_text())
+        self.release("second")
+        self.assertIn("2a3\n> second\n", self.finish(second))
+        self.finish(third)
+        self.wait_for(lambda: f"Finished Process ID : {third.pid}\n" in self.log.read_text())
+        self.assertEqual(self.target.read_text(), "original\nfirst\nsecond\nthird\n")
+        self.assertFalse(list(self.root.glob("temp??????")))
+        records = self.log.read_text()
+        self.assertTrue(records.startswith(previous))
+        restarted = records[len(previous):]
+        self.assertEqual(re.findall(r"Requested Process ID : (\d+),", restarted),
+                         [str(second.pid), str(third.pid)])
+        self.assertEqual(re.findall(r"Finished Process ID : (\d+)\n", restarted),
+                         [str(second.pid), str(third.pid)])
+
+    def test_daemon_exit_does_not_mask_vim_failure(self):
+        with self.adopted_server():
+            client = self.spawn_client("failed-exit", True, "-t", "-s", "-d")
+            self.wait_for(lambda: self.started("failed-exit"))
+        self.release("failed-exit")
+        stdout, stderr = client.communicate(timeout=8)
+        self.assertEqual(client.returncode, 1, stdout + stderr)
+        self.assertNotIn("There was", stdout)
+        self.assertNotIn("##[File Size]##", stdout)
+        self.assertNotIn("##[Compare with Previous File]##", stdout)
+        self.assertEqual(self.target.read_text(), "original\n")
+        self.assertFalse(list(self.root.glob("temp??????")))
 
     def test_killed_wrapper_keeps_running_vim_exclusive(self):
         import fcntl

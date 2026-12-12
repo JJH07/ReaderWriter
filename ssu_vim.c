@@ -400,7 +400,9 @@ cleanup:
         result = 1;
     if (edit_lock >= 0)
         close(edit_lock);
-    if (permission && kill(ofm, SIGUSR2) < 0)
+    /* A vanished daemon cannot receive completion. Preserve the edit's
+     * own status, including any earlier editor, diff or cleanup failure. */
+    if (permission && kill(ofm, SIGUSR2) < 0 && errno != ESRCH)
         result = 1;
     return result;
 }

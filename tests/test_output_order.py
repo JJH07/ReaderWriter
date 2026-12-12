@@ -1,4 +1,5 @@
 """Compare stdio ordering with the unmodified, pinned original client."""
+from contextlib import contextmanager
 import errno
 import fcntl
 import os
@@ -20,6 +21,7 @@ class OutputOrderTests(unittest.TestCase):
     setUp = integration.OriginalContractTests.setUp
     tearDown = integration.OriginalContractTests.tearDown
     start_server = integration.OriginalContractTests.start_server
+    adopted_server = integration.OriginalContractTests.adopted_server
     spawn_client = integration.OriginalContractTests.spawn_client
     started = integration.OriginalContractTests.started
     release = integration.OriginalContractTests.release
@@ -139,7 +141,7 @@ class OutputOrderTests(unittest.TestCase):
         # Give the original's first-PID-only lookup this test's real daemon,
         # excluding zombies left by earlier tests; the C source is unchanged.
         bindir = self.root / "lookup"
-        bindir.mkdir()
+        bindir.mkdir(exist_ok=True)
         lookup = bindir / "ps"
         lookup.write_text(f"#!/bin/sh\nprintf 'PID TTY TIME CMD\\n{self.daemon} ? 00:00:00 ssu_ofm\\n'\n")
         lookup.chmod(0o755)
@@ -172,6 +174,44 @@ class OutputOrderTests(unittest.TestCase):
                     self.assertEqual(orders[0], ["editor", "diff", "time", "changed", "size", "compare"])
                     self.assertEqual(orders[1], orders[0])
 
+    @contextmanager
+    def request_guard(self, binary):
+        if binary == integration.CLIENT:
+            yield
+            return
+        # The original predates the request mutex. Keep the daemon from
+        # discarding its bytes between the FIFO write and SIGUSR1.
+        with (self.root / "tmp/fifo").open("rb", buffering=0) as fifo:
+            fcntl.flock(fifo, fcntl.LOCK_EX)
+            yield
+
+    def test_saved_edit_after_daemon_exit_matches_original(self):
+        results = []
+        for binary in (self.original_client(), integration.CLIENT):
+            for name in ("started-edited", "gate-edited"):
+                (self.root / name).unlink(missing_ok=True)
+            self.target.write_text("original\n")
+            os.utime(self.target, (946684800, 946684800))
+            with self.adopted_server():
+                with self.request_guard(binary):
+                    client = self.spawn_client("edited", True, "-t", "-s", "-d",
+                                               executable=binary, env=self.editing_environment())
+                    self.wait_for(lambda: self.started("edited"))
+            # The daemon has been killed and reaped before Vim saves.
+            self.release("edited")
+            stdout, stderr = client.communicate(timeout=12)
+            self.assertEqual(self.target.read_text(), "original\nedited\n")
+            self.assertFalse(list(self.root.glob("temp??????")))
+            self.assertIn("1a2\n> edited\n", stdout)
+            _, marker, report = stdout.rpartition("##[Modification Time]##\n")
+            self.assertTrue(marker, stdout + stderr)
+            results.append((client.returncode, report))
+        self.assertEqual(results[0], (0, "There was modification.\n##[File Size]##\n"
+                                      "Before modification : 9(bytes)\n"
+                                      "After modification : 16(bytes)\n"
+                                      "##[Compare with Previous File]##\n"))
+        self.assertEqual(results[1], results[0])
+
     def queued_report(self, binary, mode, label, environment):
         for name in ("started-first", "gate-first", "started-" + label):
             (self.root / name).unlink(missing_ok=True)
@@ -189,11 +229,7 @@ class OutputOrderTests(unittest.TestCase):
             self.assertEqual(self.target.read_text(), "original\n")
             self.release("first")
 
-        with (self.root / "tmp/fifo").open("rb", buffering=0) as fifo:
-            # The original predates the request mutex. Keep the daemon from
-            # discarding its bytes between the FIFO write and SIGUSR1.
-            if binary != integration.CLIENT:
-                fcntl.flock(fifo, fcntl.LOCK_EX)
+        with self.request_guard(binary):
             output = self.terminal_output(binary, mode, options=("-t", "-s", "-d"),
                                           answer=b"yes\n", env=dict(environment, CASE_LABEL=label),
                                           on_wait=release_first)
