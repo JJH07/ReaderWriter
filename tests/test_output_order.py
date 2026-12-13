@@ -74,6 +74,86 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertTrue(original.startswith("original\n"), original)
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
+    def test_read_failures_match_original(self):
+        self.start_server()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        (self.root / "directory").mkdir()
+        (self.root / "dangling").symlink_to("absent")
+        private = self.root / "private"
+        private.write_text("keep\n")
+        private.chmod(0)
+
+        def read(binary, name, mode, options):
+            result = subprocess.run([binary, name, mode, *options], cwd=self.root,
+                                    env=env, input="no\n", text=True, capture_output=True,
+                                    timeout=8)
+            return result.returncode, self.normalize_times(result.stdout), result.stderr
+
+        for name in ("absent", "directory", "dangling", "private"):
+            for mode in ("-r", "-rw"):
+                for options in ((), ("-t", "-s", "-d")):
+                    with self.subTest(name=name, mode=mode, options=options):
+                        if name == "private" and os.access(private, os.R_OK):
+                            self.skipTest("Test user can read a mode 000 file")
+                        original = read(self.original_client(), name, mode, options)
+                        status, output, error = original
+                        if name == "absent":
+                            # lstat fails before cat or the confirmation prompt.
+                            self.assertEqual((status, output), (1, ""))
+                            self.assertIn("lstat() error", error)
+                        else:
+                            self.assertEqual(status, 0)
+                            self.assertTrue(error.startswith("cat: "), error)
+                            prompt = f"\nWould you like to modify '{name}'? (yes/no) : "
+                            if not options:
+                                self.assertEqual(output, prompt if mode == "-rw" else "")
+                            elif mode == "-rw":
+                                footer = "##[Modification Time]##\nThere was no modification.\n"
+                                self.assertTrue(output.endswith(prompt + footer), output)
+                        self.assertEqual(read(integration.CLIENT, name, mode, options), original)
+        private.chmod(0o600)
+        self.assertEqual(private.read_text(), "keep\n")
+        self.assertEqual(os.readlink(self.root / "dangling"), "absent")
+        self.assertFalse((self.root / "absent").exists())
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+
+    def test_read_failure_yes_reaches_fifo_open(self):
+        self.start_server()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        # Make the daemon visible but leave ./tmp/fifo absent in this directory.
+        # This isolates the user's decision from the later editing protocol.
+        work = self.root / "isolated"
+        work.mkdir()
+        (work / "dangling").symlink_to("absent")
+        results = []
+        for binary in (self.original_client(), integration.CLIENT):
+            result = subprocess.run([binary, "dangling", "-rw"], cwd=work, env=env,
+                                    input="yes\n", text=True, capture_output=True, timeout=8)
+            results.append((result.returncode, result.stdout, result.stderr))
+        self.assertEqual(results[0][:2], (1, "\nWould you like to modify 'dangling'? (yes/no) : "
+                                             "error in fifoopen\n"))
+        self.assertIn("cat: ", results[0][2])
+        self.assertEqual(results[1], results[0])
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+
+    def test_cat_output_failure_matches_original(self):
+        # GNU cat also returns 1 when it cannot write its output.
+        self.start_server()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        with open("/dev/full", "wb", buffering=0) as full:
+            for mode in ("-r", "-rw"):
+                with self.subTest(mode=mode):
+                    results = []
+                    for binary in (self.original_client(), integration.CLIENT):
+                        result = subprocess.run([binary, "sample.txt", mode], cwd=self.root,
+                                                env=env, input="no\n", text=True, stdout=full,
+                                                stderr=subprocess.PIPE, timeout=8)
+                        results.append((result.returncode, result.stderr))
+                    self.assertEqual(results[0][0], 0)
+                    self.assertIn("cat: ", results[0][1])
+                    self.assertEqual(results[1], results[0])
+        self.assertNotIn("Requested Process ID", self.log.read_text())
+
     def test_name_path_and_repeated_options_match_original(self):
         self.start_server()
         name = "한 글" + "x" * 248
@@ -113,7 +193,7 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
     def terminal_output(self, binary, mode, *, options=("-t",), answer=b"no\n",
-                        env=None, on_wait=None):
+                        env=None, on_wait=None, expected_stderr=""):
         master, slave = pty.openpty()
         try:
             process = subprocess.Popen([binary, "sample.txt", mode, *options], cwd=self.root,
@@ -152,7 +232,7 @@ class OutputOrderTests(unittest.TestCase):
             self.assertIsNone(on_wait, "The queued client did not print its wait message")
             _, stderr = process.communicate(timeout=3)
             self.assertEqual(process.returncode, 0, stderr)
-            self.assertEqual(stderr, "")
+            self.assertEqual(stderr, expected_stderr)
         finally:
             os.close(master)
         return output.decode().replace("\r\n", "\n")
@@ -165,6 +245,18 @@ class OutputOrderTests(unittest.TestCase):
                 current = self.terminal_output(integration.CLIENT, mode)
                 self.assertTrue(original.startswith("##[Modification Time]##\n"), original)
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
+
+    def test_read_failure_prompt_precedes_terminal_input(self):
+        self.target.unlink()
+        self.target.symlink_to("absent")
+        self.start_server()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        outputs = [self.terminal_output(binary, "-rw", options=(), env=env,
+                                        expected_stderr="cat: sample.txt: No such file or directory\n")
+                   for binary in (self.original_client(), integration.CLIENT)]
+        self.assertIn("\nWould you like to modify 'sample.txt'? (yes/no) : ", outputs[0])
+        self.assertEqual(outputs[1], outputs[0])
+        self.assertNotIn("Requested Process ID", self.log.read_text())
 
     def editing_environment(self):
         # Give the original's first-PID-only lookup this test's real daemon,

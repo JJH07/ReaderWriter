@@ -130,7 +130,11 @@ static int run_cat(void)
         perror("execl(cat)");
         _exit(127);
     }
-    return wait_child(child);
+    /* GNU cat reports I/O errors itself and exits with 1. The original
+     * client still finished -r normally or continued to the -rw prompt.
+     * Keep exec, signal and wait failures separate. */
+    int status = wait_child(child);
+    return status == 1 ? 0 : status;
 }
 
 static void waiting(void)
