@@ -105,14 +105,14 @@ class OriginalContractTests(unittest.TestCase):
             # /proc can report ESRCH if the process disappears after open().
             return False
 
-    def find_test_daemon(self):
+    def find_test_daemon(self, *, work=None, executable=SERVER):
         # Identify this fixture's daemon independently of the log under test.
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
             try:
-                if (entry / "comm").read_text().strip() == "ssu_ofm" and \
-                        os.readlink(entry / "cwd") == str(self.root):
+                if (os.readlink(entry / "cwd") == str(work or self.root) and
+                        os.path.samefile(entry / "exe", executable)):
                     return int(entry.name)
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
@@ -471,6 +471,15 @@ class OriginalContractTests(unittest.TestCase):
             result = subprocess.run([binary, "sample.txt", "-p", directory], cwd=work,
                                     env=dict(self.env, LC_ALL="C"), timeout=8,
                                     text=True, capture_output=True)
+            if result.returncode == 0:
+                # A regression may have left a daemon in either comparison root.
+                pid = self.find_test_daemon(work=work, executable=binary)
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    self.wait_for(lambda: not self.process_alive(pid))
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(result.stdout, "")
             self.assertFalse((work / "tmp").exists())
@@ -482,29 +491,46 @@ class OriginalContractTests(unittest.TestCase):
         base = "a" * 200 + "/" + "b" * 200
         for work in (old, new):
             (work / base).mkdir(parents=True)
+            shutil.copyfile(self.target, work / "sample.txt")
             (work / base / "file").write_text("keep\n")
             (work / base / "link").symlink_to("missing")
+            (work / base / "loop").symlink_to("loop")
             (work / base / "locked").mkdir(mode=0o555)
+
+        def padded(leaf, size=498):
+            # Keep the raw separators in argv without changing the final entry.
+            count = size - len(os.fsencode(base + leaf))
+            self.assertGreater(count, 0)
+            return base + "/" * count + leaf
+
         before = set(new.rglob("*"))
         cases = []
         for size in (497, 498):
-            for parent in ("missing", "file", "link"):
+            for parent in ("missing", "file", "link", "loop"):
                 prefix = f"{base}/{parent}/"
                 cases.append((parent, prefix + "x" * (size - len(prefix))))
             cases.append(("long component", "x" * size))
         cases.append(("absent leaf", base + "/" + "x" * 96))
         cases.append(("trailing slash", base + "/" + "y" * 95 + "/"))
-        cases.append(("existing file", base + "/" * 93 + "file"))
-        cases.append(("dangling link", base + "/" * 93 + "link"))
-        if not os.access(new / base / "locked", os.W_OK):
-            cases.append(("unwritable parent", base + "/locked/" + "x" * 89))
+        for leaf in ("file", "link", "loop"):
+            cases.append(("final " + leaf, padded(leaf)))
+            cases.append(("final " + leaf + "/", padded(leaf + "/")))
+        # Linux counts the terminating NUL and checks length before trimming '/'.
+        for size in (4095, 4096):
+            cases.append(("directory with trailing slashes", padded("", size)))
+            cases.append(("absent leaf at path limit", padded(f"fresh-{size}", size)))
+        cases.append(("unwritable parent", base + "/locked/" + "x" * 89))
         for kind, directory in cases:
-            with self.subTest(kind=kind, size=len(directory)):
+            with self.subTest(kind=kind, size=len(os.fsencode(directory))):
+                if kind == "unwritable parent" and os.access(new / base / "locked", os.W_OK):
+                    self.skipTest("Test user can write to the mode 0555 directory")
                 expected = rejected(previous, old, directory)
                 self.assertEqual(rejected(SERVER, new, directory), expected)
                 self.assertEqual(set(new.rglob("*")), before)
+        self.assertEqual((new / "sample.txt").read_bytes(), self.target.read_bytes())
         self.assertEqual((new / base / "file").read_text(), "keep\n")
         self.assertEqual(os.readlink(new / base / "link"), "missing")
+        self.assertEqual(os.readlink(new / base / "loop"), "loop")
         # Successful control for the 497-byte case exercised above on SERVER.
         (self.root / base).mkdir(parents=True)
         self.start_server("-p", base + "/" + "한" * 31 + "ab", executable=str(previous))
