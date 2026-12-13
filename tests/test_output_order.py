@@ -333,14 +333,15 @@ class OutputOrderTests(unittest.TestCase):
                                       "##[Compare with Previous File]##\n"))
         self.assertEqual(results[1], results[0])
 
-    def queued_report(self, binary, mode, label, environment):
-        for name in ("started-first", "gate-first", "started-" + label):
+    def queued_report(self, binary, mode, label, environment, *, replace=False):
+        holder = "noop" if replace else "first"
+        for name in ("started-" + holder, "gate-" + holder, "started-" + label):
             (self.root / name).unlink(missing_ok=True)
         self.target.write_text("original\n")
         os.utime(self.target, (946684800, 946684800))
         completed = self.log.read_text().count("Finished Process ID")
-        first = self.spawn_client("first", True)
-        self.wait_for(lambda: self.started("first"))
+        first = self.spawn_client(holder, True)
+        self.wait_for(lambda: self.started(holder))
 
         def release_first(pid):
             request = f"Requested Process ID : {pid}, Requested Filename : sample.txt\n"
@@ -348,7 +349,13 @@ class OutputOrderTests(unittest.TestCase):
             self.assertIsNone(first.poll())
             self.assertFalse(self.started(label))
             self.assertEqual(self.target.read_text(), "original\n")
-            self.release("first")
+            if replace:
+                # Keep a name for the old inode to detect writes through a stale fd.
+                os.link(self.target, self.root / "old-file")
+                new = self.root / "replacement"
+                new.write_text("replacement\n")
+                new.replace(self.target)
+            self.release(holder)
 
         with self.request_guard(binary):
             output = self.terminal_output(binary, mode, options=("-t", "-s", "-d"),
@@ -357,7 +364,12 @@ class OutputOrderTests(unittest.TestCase):
         self.finish(first)
         self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == completed + 2)
         self.assertTrue(self.started(label))
-        self.assertEqual(self.target.read_text(), "original\nfirst\n" + ("" if label == "noop" else "second\n"))
+        base = "replacement\n" if replace else "original\nfirst\n"
+        self.assertEqual(self.target.read_text(), base + ("" if label == "noop" else "second\n"))
+        if replace:
+            old = self.root / "old-file"
+            self.assertEqual(old.read_text(), "original\n")
+            old.unlink()
         self.assertFalse(list(self.root.glob("temp??????")))
 
         # Compare the full prefix and final report, skipping repeated waits
@@ -369,6 +381,21 @@ class OutputOrderTests(unittest.TestCase):
         _, heading, report = rest.rpartition("##[Modification Time]##\n")
         self.assertTrue(heading, output)
         return prefix, report
+
+    def test_queued_replacement_matches_original(self):
+        self.start_server()
+        environment = self.editing_environment()
+        for mode in ("-w", "-rw"):
+            with self.subTest(mode=mode):
+                original = self.queued_report(self.original_client(), mode, "second",
+                                              environment, replace=True)
+                current = self.queued_report(integration.CLIENT, mode, "second",
+                                             environment, replace=True)
+                self.assertEqual(current, original)
+                self.assertEqual(current[1], "There was modification.\n##[File Size]##\n"
+                                 "Before modification : 9(bytes)\n"
+                                 "After modification : 19(bytes)\n"
+                                 "##[Compare with Previous File]##\n1a2\n> second\n")
 
     def test_queued_edit_report_matches_original(self):
         self.start_server()

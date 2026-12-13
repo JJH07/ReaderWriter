@@ -1030,6 +1030,74 @@ class OriginalContractTests(unittest.TestCase):
                 self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                                 records.index(f"Finished Process ID : {second.pid}\n"))
 
+    def check_unavailable_queued_target(self, mode, *, fifo):
+        self.start_server()
+        first = self.spawn_client("noop", True)
+        self.wait_for(lambda: self.started("noop"))
+        failed = subprocess.Popen([CLIENT, "sample.txt", mode, "-t", "-s", "-d"],
+                                  cwd=self.root, env=dict(self.env, CASE_LABEL="unexpected"),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.clients.append(failed)
+        if mode == "-rw":
+            failed.stdin.write("yes\n")
+            failed.stdin.flush()
+        self.wait_for(lambda: f"Requested Process ID : {failed.pid}," in self.log.read_text())
+        successor = self.spawn_client("after")
+        self.wait_for(lambda: f"Requested Process ID : {successor.pid}," in self.log.read_text())
+        # Keep the successor from inspecting the path until it is restored.
+        successor.send_signal(signal.SIGSTOP)
+        try:
+            state = Path(f"/proc/{successor.pid}/stat")
+            self.wait_for(lambda: state.read_text().rsplit(")", 1)[1].split()[0] == "T")
+            self.assertIsNone(first.poll())
+            self.assertIsNone(failed.poll())
+            self.target.unlink()
+            if fifo:
+                os.mkfifo(self.target)
+            self.release("noop")
+            out, err = first.communicate(timeout=8)
+            # The first editor does not save. Its final lstat sees the new
+            # FIFO or reports the missing path, then releases the token.
+            self.assertEqual(first.returncode, 0 if fifo else 1, out + err)
+            if not fifo:
+                self.assertIn("lstat error\n", out)
+            try:
+                stdout, stderr = failed.communicate(timeout=6)
+            except subprocess.TimeoutExpired:
+                self.fail("Queued client did not release the changed target")
+            self.assertEqual(failed.returncode, 1, stdout + stderr)
+            self.assertEqual(stderr, "")
+            if mode == "-rw":
+                self.assertTrue(stdout.startswith("original\n"), stdout)
+                self.assertIn("\nWould you like to modify 'sample.txt'? (yes/no) : ", stdout)
+            self.assertEqual(stdout.count("##[Modification Time]##"), 1)
+            self.assertNotIn("##[File Size]##", stdout)
+            self.assertNotIn("##[Compare with Previous File]##", stdout)
+            self.assertFalse(self.started("unexpected"))
+            self.assertFalse(list(self.root.glob("temp??????")))
+            self.wait_for(lambda: f"Finished Process ID : {failed.pid}\n" in self.log.read_text())
+            if fifo:
+                self.assertTrue(self.target.is_fifo())
+                self.target.unlink()
+            else:
+                self.assertFalse(os.path.lexists(self.target))
+            self.target.write_text("restored\n")
+        finally:
+            successor.send_signal(signal.SIGCONT)
+        self.finish(successor)
+        self.assertEqual(self.target.read_text(), "restored\nafter\n")
+        self.wait_for(lambda: f"Finished Process ID : {successor.pid}\n" in self.log.read_text())
+        completed = re.findall(r"Finished Process ID : (\d+)", self.log.read_text())
+        self.assertEqual(completed, [str(p.pid) for p in (first, failed, successor)])
+        self.assertFalse(list(self.root.glob("temp??????")))
+
+    def test_queued_target_deleted_releases_successor(self):
+        self.check_unavailable_queued_target("-rw", fifo=False)
+
+    def test_queued_target_replaced_by_fifo_releases_successor(self):
+        self.check_unavailable_queued_target("-w", fifo=True)
+
     def test_snapshot_write_failure_releases_queued_successor(self):
         import resource
 

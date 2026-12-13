@@ -258,7 +258,7 @@ static int request_edit(void)
     return 0;
 }
 
-static int edit_file(void)
+static int edit_file(int was_regular)
 {
     edit_lock = open("tmp", O_RDONLY | O_DIRECTORY);
     if (edit_lock < 0 || flock(edit_lock, LOCK_EX) < 0)
@@ -268,8 +268,15 @@ static int edit_file(void)
         return -1;
     temp_created = 1;
     fcntl(output, F_SETFD, FD_CLOEXEC);
-    int input = open(filename, O_RDONLY | O_CLOEXEC);
-    if (input < 0) {
+    /* A regular file may have been replaced while we waited. Do not block
+     * opening a FIFO or copy a device stream while holding the edit token.
+     * Check the opened file, allowing a different regular file at this path. */
+    int input = open(filename, O_RDONLY | O_CLOEXEC | (was_regular ? O_NONBLOCK : 0));
+    struct stat current;
+    if (input < 0 || (was_regular &&
+                      (fstat(input, &current) < 0 || !S_ISREG(current.st_mode)))) {
+        if (input >= 0)
+            close(input);
         close(output);
         return -1;
     }
@@ -365,7 +372,7 @@ int main(int argc, char **argv)
         should_edit = scanf("%255s", buffer) == 1 && strcmp(buffer, "yes") == 0;
     }
     int result = 1;
-    if (should_edit && (request_edit() < 0 || edit_file() != 0))
+    if (should_edit && (request_edit() < 0 || edit_file(S_ISREG(statbuf.st_mode)) != 0))
         goto cleanup;
     if (lstat(filename, &statbuf2) < 0) {
         printf("lstat error\n");
