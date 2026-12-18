@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import errno
 import fcntl
+from itertools import combinations
 import os
 from pathlib import Path
 import pty
@@ -305,6 +306,54 @@ class OutputOrderTests(unittest.TestCase):
         with (self.root / "tmp/fifo").open("rb", buffering=0) as fifo:
             fcntl.flock(fifo, fcntl.LOCK_EX)
             yield
+
+    def test_reporting_option_combinations_match_original(self):
+        self.start_server()
+        env = self.editing_environment()
+        original = self.original_client()
+        flags = ("-t", "-s", "-d")
+        cases = (("-r", b""), ("-rw", b"no\n"), ("-w", b""), ("-rw", b"yes\n"))
+
+        def run(binary, mode, answer, options):
+            self.target.write_text("original\n")
+            os.utime(self.target, (946684800, 946684800))
+            before = self.log.read_text().count("Finished Process ID")
+            edit = mode == "-w" or answer == b"yes\n"
+            with self.request_guard(binary):
+                output = self.terminal_output(binary, mode, options=options,
+                                              answer=answer, env=env)
+            if not edit:
+                self.assertEqual(self.target.read_text(), "original\n")
+                self.assertEqual(self.log.read_text().count("Finished Process ID"), before)
+                return self.normalize_times(output)
+
+            self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == before + 1)
+            self.assertEqual(self.target.read_text(), "original\nedited\n")
+            self.assertFalse(list(self.root.glob("temp??????")))
+            # Skip Vim's screen controls and scheduling-dependent waits.
+            # Each selected report must occur exactly once, in the original order.
+            reports = (("-t", "##[Modification Time]##\nThere was modification.\n"),
+                       ("-s", "##[File Size]##\nBefore modification : 9(bytes)\n"
+                              "After modification : 16(bytes)\n"),
+                       ("-d", "##[Compare with Previous File]##\n1a2\n> edited\n"))
+            for flag, report in reports:
+                header = report.splitlines()[0]
+                count = 2 if flag == "-t" else 1
+                self.assertEqual(output.count(header), count if flag in options else 0, output)
+            expected = "".join(report for flag, report in reports if flag in options)
+            if expected:
+                self.assertTrue(output.endswith(expected), output)
+            # The time preamble takes three lines. The read, blank line and
+            # echoed confirmation in -rw take three more for this fixture.
+            lines = (3 if "-t" in options else 0) + (3 if mode == "-rw" else 0)
+            return self.normalize_times("".join(output.splitlines(True)[:lines]))
+
+        for count in range(len(flags) + 1):
+            for options in combinations(flags, count):
+                for mode, answer in cases:
+                    with self.subTest(mode=mode, answer=answer, options=options):
+                        reference = run(original, mode, answer, options)
+                        self.assertEqual(run(integration.CLIENT, mode, answer, options), reference)
 
     def test_saved_edit_after_daemon_exit_matches_original(self):
         results = []

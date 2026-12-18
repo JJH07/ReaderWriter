@@ -189,6 +189,18 @@ class OriginalContractTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in ROOT.glob("*.c")), ["ssu_ofm.c", "ssu_vim.c"])
         self.assertFalse(list(ROOT.glob("*.h")))
 
+        # Exercise both binaries from the isolated build, not the CI checkout.
+        self.start_server(executable=build / "ssu_ofm")
+        client = self.spawn_client("isolated", executable=build / "ssu_vim")
+        self.finish(client)
+        self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
+        read = subprocess.run([build / "ssu_vim", "sample.txt", "-r"], cwd=self.root,
+                              env=self.env, capture_output=True, text=True, timeout=12)
+        self.assertEqual((read.returncode, read.stdout, read.stderr),
+                         (0, "original\nisolated\n", ""))
+        self.assertEqual(self.target.read_text(), read.stdout)
+        self.assertFalse(list(self.root.glob("temp??????")))
+
     def test_read_only_stdout_is_unchanged(self):
         result = self.run_client("-r", "-s", "-d")
         self.assertEqual(result.returncode, 0, result.stderr)
