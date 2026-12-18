@@ -9,6 +9,7 @@ import pty
 import re
 import select
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -17,6 +18,7 @@ import test_integration as integration
 ORIGINAL = "a2dbeb73c1d2b5e7a58cf536b27dd4c40497d3e0"
 PRE_CANCEL = "bf45a94670e7f2f8823bd82cf952962e37d0315f"
 PRE_OPTIONS = "f463196e25179f98b9a392a7108f8ceb9586ef9d"
+PRE_QUEUE_SPACE = "329e3fa8ae84546bb402bf0571744cf8422f502d"
 
 
 class OutputOrderTests(unittest.TestCase):
@@ -25,6 +27,8 @@ class OutputOrderTests(unittest.TestCase):
     tearDown = integration.OriginalContractTests.tearDown
     start_server = integration.OriginalContractTests.start_server
     adopted_server = integration.OriginalContractTests.adopted_server
+    reap_server = integration.OriginalContractTests.reap_server
+    find_test_daemon = integration.OriginalContractTests.find_test_daemon
     spawn_client = integration.OriginalContractTests.spawn_client
     started = integration.OriginalContractTests.started
     release = integration.OriginalContractTests.release
@@ -115,6 +119,52 @@ class OutputOrderTests(unittest.TestCase):
         self.assertFalse((self.root / "tmp").exists())
         self.assertFalse((self.root / "ssu_log.txt").exists())
         self.assertFalse(list((self.root / "logs").iterdir()))
+
+    def queue_startup(self, binary, args):
+        # The original flushes its startup log only for terminal stdout and
+        # cannot traverse the tmp directory it would create with mode 0666.
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, self.reap_server():
+            work = Path(directory)
+            (work / "sample.txt").write_bytes(b"original\n")
+            (work / "tmp").mkdir()
+            log = work / "ssu_log.txt"
+            master, slave = pty.openpty()
+            try:
+                try:
+                    result = subprocess.run([binary, "sample.txt", *args], cwd=work,
+                                            env=dict(self.env, LC_ALL="C"), stdin=subprocess.DEVNULL,
+                                            stdout=slave, stderr=subprocess.PIPE, timeout=8)
+                finally:
+                    os.close(slave)
+                self.daemon = self.find_test_daemon(work=work, executable=binary)
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+                self.assertIsNotNone(self.daemon)
+                # The original launcher exits before the daemon is ready.
+                self.wait_for(lambda: (work / "tmp/fifo").is_fifo() and log.exists()
+                              and log.read_bytes().count(b"\n") >= 2)
+                self.assertTrue(select.select([master], [], [], 3)[0])
+                output = os.read(master, 4096)
+            finally:
+                os.close(master)
+            records = log.read_bytes()
+            header = f"<<Daemon Process Initialized with pid : {self.daemon}>>\n".encode()
+            self.assertTrue(records.startswith(header), records)
+            return output, records[len(header):]
+
+    def test_queue_size_whitespace_matches_original(self):
+        original = self.historical_program(ORIGINAL, "ssu_ofm")
+        previous = self.historical_program(PRE_QUEUE_SPACE, "ssu_ofm")
+        for args, count in ((["-n", "2 "], 2), (["-n", " \t+001\t\r\n\v\f "], 1),
+                            (["-n", "2", "-n", "0\t"], 0),
+                            (["-n", "2147483647 ", "-n", "1025"], 1025)):
+            with self.subTest(args=args):
+                expected = self.queue_startup(original, args)
+                self.assertEqual(expected, (b"Daemon Process Initialization\r\n",
+                                            f"Initialized with Default Value : {count}\n".encode()))
+                self.assertEqual(self.option_diagnostic(previous, ["sample.txt", *args],
+                                                        dict(self.env, LC_ALL="C")),
+                                 b"Invalid Daemon Option\n: Invalid argument\n")
+                self.assertEqual(self.queue_startup(integration.SERVER, args), expected)
 
     @staticmethod
     def normalize_times(output):

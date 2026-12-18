@@ -457,7 +457,8 @@ class OriginalContractTests(unittest.TestCase):
 
     def test_queue_size_argument_boundaries(self):
         # The last valid -n wins. Parse INT_MAX without allocating that queue.
-        for invalid in ("", "-1", "1x", "2147483648", "9" * 80):
+        for invalid in ("", "-1", "1x", "2147483648", "9" * 80, " \t\n", "+ ",
+                        "-1 ", "2x", "2 x", "2 3", "2147483648 ", "9" * 80 + " "):
             with self.subTest(value=invalid):
                 self.assert_invalid_daemon_options("-n", invalid, "-n", "1")
         self.start_server("-n", "2147483647", "-n", "+001")
@@ -1009,6 +1010,12 @@ static int copy_log_test(const char *program, const char *name,
 
     @contextmanager
     def adopted_server(self):
+        with self.reap_server():
+            self.start_server()
+            yield
+
+    @contextmanager
+    def reap_server(self):
         """Keep the daemon's PID until we explicitly reap it at context exit."""
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
@@ -1017,7 +1024,6 @@ static int copy_log_test(const char *program, const char *name,
         self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, ctypes.c_ulong(1), 0, 0, 0), 0)
         try:
-            self.start_server()
             yield
         finally:
             try:

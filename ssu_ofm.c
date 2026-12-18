@@ -13,6 +13,7 @@
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
+#include <ctype.h>
 
 #define BIT_l 1
 #define BIT_t 2
@@ -93,7 +94,12 @@ static int parse(int argc, char **argv)
             char *end;
             errno = 0;
             long count = strtol(argv[i], &end, 10);
-            if (errno || end == argv[i] || *end || count < 0 || count > INT_MAX)
+            if (errno || end == argv[i] || count < 0 || count > INT_MAX)
+                return invalid_option(EINVAL);
+            /* Accept padding around the number, but not a partial number. */
+            while (isspace((unsigned char)*end))
+                ++end;
+            if (*end)
                 return invalid_option(EINVAL);
             queuesize = (int)count;
             bitset |= BIT_n;
