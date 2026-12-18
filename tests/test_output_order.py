@@ -15,6 +15,7 @@ import unittest
 import test_integration as integration
 
 ORIGINAL = "a2dbeb73c1d2b5e7a58cf536b27dd4c40497d3e0"
+PRE_CANCEL = "bf45a94670e7f2f8823bd82cf952962e37d0315f"
 
 
 class OutputOrderTests(unittest.TestCase):
@@ -31,11 +32,14 @@ class OutputOrderTests(unittest.TestCase):
     process_alive = staticmethod(integration.OriginalContractTests.process_alive)
 
     def original_client(self):
-        binary = self.root / "original-client"
+        return self.historical_client(ORIGINAL)
+
+    def historical_client(self, revision):
+        binary = self.root / ("client-" + revision[:8])
         if not binary.exists():
-            source = subprocess.run(["git", "show", ORIGINAL + ":ssu_vim.c"],
+            source = subprocess.run(["git", "show", revision + ":ssu_vim.c"],
                                     cwd=integration.ROOT, capture_output=True, check=True).stdout
-            path = self.root / "original-client.c"
+            path = binary.with_suffix(".c")
             path.write_bytes(source)
             # The original contains known warnings/unsafe signal code. Build
             # it unchanged as an output oracle, not as the sanitizer target.
@@ -194,7 +198,7 @@ class OutputOrderTests(unittest.TestCase):
                 self.assertEqual(self.normalize_times(current), self.normalize_times(original))
 
     def terminal_output(self, binary, mode, *, options=("-t",), answer=b"no\n",
-                        env=None, on_wait=None, expected_stderr=""):
+                        env=None, on_wait=None, expected_stderr="", before_answer=None):
         master, slave = pty.openpty()
         try:
             process = subprocess.Popen([binary, "sample.txt", mode, *options], cwd=self.root,
@@ -223,6 +227,8 @@ class OutputOrderTests(unittest.TestCase):
                     break
                 output += chunk
                 if mode == "-rw" and not answered and b"(yes/no) : " in output:
+                    if before_answer is not None:
+                        before_answer()
                     os.write(master, answer)
                     answered = True
                 if on_wait and re.search(rb"Waiting for Token\.\.\.sample\.txt\[[^\r\n]+\]\r?\n", output):
@@ -237,6 +243,112 @@ class OutputOrderTests(unittest.TestCase):
         finally:
             os.close(master)
         return output.decode().replace("\r\n", "\n")
+
+    def cancel_after_change(self, binary, options, *, same_second=False, literal=False):
+        self.target.write_text("original\n")
+        os.utime(self.target, (946684800, 946684800))
+        records = self.log.read_bytes()
+
+        def save_elsewhere():
+            self.target.write_text("original\nexternal\n")
+            seconds = 946684800 if same_second else 978307200
+            os.utime(self.target, (seconds, seconds))
+
+        diagnostic = ""
+        if "-d" in options and not same_second and not literal:
+            diagnostic = "diff: tempXXXXXX: No such file or directory\n"
+        output = self.terminal_output(binary, "-rw", options=options,
+                                      env=dict(self.editing_environment(), LC_ALL="C"),
+                                      before_answer=save_elsewhere, expected_stderr=diagnostic)
+        self.assertEqual(self.target.read_text(), "original\nexternal\n")
+        self.assertEqual(self.log.read_bytes(), records)
+        self.assertFalse(self.started("edited"))
+        self.assertNotIn("Waiting for Token...", output)
+        return self.normalize_times(output)
+
+    def test_cancel_after_external_change_matches_original(self):
+        self.start_server()
+        flags = ("-t", "-s", "-d")
+        for count in range(len(flags) + 1):
+            for options in combinations(flags, count):
+                with self.subTest(options=options):
+                    original = self.cancel_after_change(self.original_client(), options)
+                    current = self.cancel_after_change(integration.CLIENT, options)
+                    self.assertEqual(current, original)
+                    self.assertEqual(current.endswith("##[Compare with Previous File]##\n"),
+                                     "-d" in options)
+                    self.assertFalse(list(self.root.glob("temp??????")))
+        # The original change test uses whole seconds, even when size differs.
+        original = self.cancel_after_change(self.original_client(), flags, same_second=True)
+        current = self.cancel_after_change(integration.CLIENT, flags, same_second=True)
+        self.assertEqual(current, original)
+        self.assertTrue(current.endswith("There was no modification.\n"))
+        self.assertNotIn("##[File Size]##", current)
+        self.assertNotIn("##[Compare with Previous File]##", current)
+
+    def test_cancel_after_external_change_redirected_order(self):
+        self.start_server()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        records = self.log.read_bytes()
+
+        def redirected(binary):
+            self.target.write_bytes(b"original\n")
+            os.utime(self.target, (946684800, 946684800))
+            with subprocess.Popen([binary, "sample.txt", "-rw", "-d"], cwd=self.root,
+                                  env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, start_new_session=True) as proc:
+                try:
+                    # The prompt stays buffered on a pipe. After cat starts,
+                    # replace the path without altering its open descriptor.
+                    self.assertTrue(select.select([proc.stdout], [], [], 8)[0])
+                    self.assertEqual(proc.stdout.readline(), b"original\n")
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(b"original\nexternal\n")
+                    os.utime(replacement, (978307200, 978307200))
+                    replacement.replace(self.target)
+                    tail, _ = proc.communicate(b"no\n", timeout=8)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                self.assertEqual(proc.returncode, 0, tail)
+            self.assertEqual(self.target.read_bytes(), b"original\nexternal\n")
+            self.assertEqual(self.log.read_bytes(), records)
+            return tail
+
+        prompt = b"\nWould you like to modify 'sample.txt'? (yes/no) : "
+        original = redirected(self.original_client())
+        self.assertEqual(original, b"diff: tempXXXXXX: No such file or directory\n" +
+                         prompt + b"##[Compare with Previous File]##\n")
+        self.assertEqual(redirected(self.historical_client(PRE_CANCEL)), prompt)
+        self.assertEqual(redirected(integration.CLIENT), original)
+
+    def test_cancel_after_external_change_protects_literal_entry(self):
+        self.start_server()
+        literal = self.root / "tempXXXXXX"
+        other = self.root / "other"
+        other.write_text("unrelated\n")
+        # Never run the original's unconditional unlink on these entries.
+        for kind in ("file", "symlink", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    literal.write_text("unrelated\n")
+                elif kind == "symlink":
+                    literal.symlink_to(other)
+                else:
+                    os.mkfifo(literal)
+                before = literal.lstat()
+                output = self.cancel_after_change(integration.CLIENT, ("-t", "-s", "-d"),
+                                                  literal=True)
+                self.assertTrue(output.endswith("After modification : 18(bytes)\n"
+                                                "##[Compare with Previous File]##\n"), output)
+                self.assertNotIn("unrelated", output)
+                self.assertTrue(os.path.samestat(before, literal.lstat()))
+                if kind == "file":
+                    self.assertEqual(literal.read_text(), "unrelated\n")
+                elif kind == "symlink":
+                    self.assertEqual(os.readlink(literal), str(other))
+                self.assertEqual(other.read_text(), "unrelated\n")
+                literal.unlink()
 
     def test_terminal_read_and_confirmation_match_original(self):
         self.start_server()

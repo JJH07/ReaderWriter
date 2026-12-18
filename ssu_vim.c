@@ -391,8 +391,17 @@ int main(int argc, char **argv)
         printf("Before modification : %ld(bytes)\n", (long)statbuf.st_size);
         printf("After modification : %ld(bytes)\n", (long)statbuf2.st_size);
     }
-    if ((bitset & BIT_d) && changed && temp_created) {
+    if ((bitset & BIT_d) && changed) {
         printf("##[Compare with Previous File]##\n");
+        if (!temp_created) {
+            /* The file changed while the user declined -rw. Preserve the
+             * missing-input diagnostic, but never pass an unrelated literal
+             * tempXXXXXX entry to diff or remove it. */
+            struct stat entry;
+            if (lstat(tempfile, &entry) < 0)
+                fprintf(stderr, "diff: %s: %s\n", tempfile, strerror(errno));
+            return 0;
+        }
         pid_t child = fork();
         if (child < 0) {
             printf("fork() error");
