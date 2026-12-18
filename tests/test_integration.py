@@ -1434,6 +1434,137 @@ static int scheduled_flock(int fd, int operation)
         self.assertEqual(set(lines), {"original", *(str(i) for i in range(6))})
         self.assertEqual(self.log.read_text().count("Requested Process ID"), 6)
 
+    def check_mixed_burst(self, capacity, *options):
+        import errno
+        import fcntl
+        import pty
+
+        self.start_server(*options)
+        other = self.root / "other"
+        other.write_text("other\n")
+        clients = {}
+        terminals = {}
+        outputs = {}
+        answered = set()
+
+        def drain(client):
+            fd = terminals[client]
+            while True:
+                try:
+                    data = os.read(fd, 8192)
+                except BlockingIOError:
+                    break
+                except OSError as error:
+                    if error.errno == errno.EIO:  # Linux PTY slave closed
+                        break
+                    raise
+                if not data:
+                    break
+                outputs[client].extend(data)
+
+        def all_waiting():
+            for client, (name, mode, label) in clients.items():
+                drain(client)
+                self.assertIsNone(client.poll(), f"{label} exited before the burst: {outputs[client]!r}")
+                if mode == "-rw" and client not in answered:
+                    prompt = f"Would you like to modify '{name}'? (yes/no) : ".encode()
+                    if prompt in outputs[client]:
+                        os.write(terminals[client], b"yes\n")
+                        answered.add(client)
+            return all(b"Waiting for Token..." in output for output in outputs.values())
+
+        # Hold the same writer lock as the clients until every process is
+        # ready. Each real Vim gets a separate terminal, input and edit label.
+        targets = ("sample.txt",) * 12 + ("other", "other", "./sample.txt", "./sample.txt")
+        with (self.root / "tmp/fifo").open("rb", buffering=0) as fifo:
+            fcntl.flock(fifo, fcntl.LOCK_EX)
+            for i, name in enumerate(targets * 4):
+                mode = "-rw" if i % 2 else "-w"
+                label = f"burst-{i:02d}"
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                try:
+                    client = subprocess.Popen(
+                        [CLIENT, name, mode, "-t"], cwd=self.root, start_new_session=True,
+                        env=dict(self.env, CASE_LABEL=label, CASE_GATE="1"),
+                        stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True)
+                    self.clients.append(client)
+                finally:
+                    os.close(slave)
+                os.set_blocking(master, False)
+                clients[client] = name, mode, label
+                terminals[client] = master
+                outputs[client] = bytearray()
+            self.wait_for(all_waiting, timeout=20)
+            self.assertEqual(len(answered), 32)
+            self.assertNotIn("Requested Process ID", self.log.read_text())
+
+        valid = {str(p.pid): label for p, (name, _, label) in clients.items()
+                 if name == "sample.txt"}
+        self.assertEqual(len(valid), 48)
+        # Keep the first editor open until the owner and all queue slots
+        # are accounted for. Process launch order is not FIFO arrival order.
+        self.wait_for(lambda: self.log.read_text().count("Requested Process ID") >= capacity + 1
+                      and any(self.started(label) for label in valid.values()), timeout=20)
+        records = self.log.read_text()
+        initial = re.findall(r"Requested Process ID : (\d+),", records)
+        self.assertEqual(len(initial), capacity + 1)
+        self.assertNotIn("Finished Process ID", records)
+        self.assertEqual([label for label in valid.values() if self.started(label)],
+                         [valid[initial[0]]])
+        self.assertEqual(self.target.read_text(), "original\n")
+        for label in valid.values():
+            self.release(label)
+
+        def finished():
+            for client in clients:
+                drain(client)
+            return all(client.poll() is not None for client in clients)
+
+        self.wait_for(finished, timeout=90)
+        for client, (name, mode, label) in clients.items():
+            drain(client)
+            _, stderr = client.communicate(timeout=3)
+            output = outputs[client].decode().replace("\r\n", "\n")
+            self.assertEqual(stderr, "", label)
+            if mode == "-rw":
+                content = "other\n" if name == "other" else "original\n"
+                self.assertIn(content + f"\nWould you like to modify '{name}'? (yes/no) : ", output)
+            if name == "sample.txt":
+                self.assertEqual(client.returncode, 0, label + output)
+                self.assertTrue(self.started(label))
+            else:
+                self.assertEqual(client.returncode, 1, label + output)
+                self.assertTrue(output.endswith(f"Can't Manage File({name}) : Incorrect ofm filename\n"),
+                                output)
+                self.assertFalse(self.started(label))
+
+        self.wait_for(lambda: self.log.read_text().count("Finished Process ID") >= len(valid))
+        records = self.log.read_text()
+        requests = re.findall(r"^Requested Process ID : (\d+), Requested Filename : (.+)$",
+                              records, re.MULTILINE)
+        self.assertCountEqual(requests, [(pid, "sample.txt") for pid in valid])
+        order = [pid for pid, _ in requests]
+        self.assertEqual(re.findall(r"^Finished Process ID : (\d+)$", records, re.MULTILINE), order)
+        outstanding = 0
+        for event in re.findall(r"^(Requested|Finished) Process ID", records, re.MULTILINE):
+            outstanding += 1 if event == "Requested" else -1
+            self.assertTrue(0 <= outstanding <= capacity + 1, records)
+        self.assertEqual(outstanding, 0)
+        self.assertEqual(self.target.read_text().splitlines(), ["original"] + [valid[p] for p in order])
+        self.assertEqual(other.read_text(), "other\n")
+        self.assertFalse(list(self.root.glob("temp??????")))
+        self.assertTrue(self.process_alive(self.daemon))
+
+    def test_mixed_burst_default_queue(self):
+        self.check_mixed_burst(16)
+
+    def test_mixed_burst_small_queue(self):
+        self.check_mixed_burst(2, "-n", "2")
+
+    def test_mixed_burst_zero_queue(self):
+        self.check_mixed_burst(0, "-n", "0")
+
     def test_default_wait_has_no_thirty_second_limit(self):
         self.start_server()
         first = self.spawn_client("first", True)
