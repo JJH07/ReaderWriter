@@ -1748,7 +1748,8 @@ static int scheduled_flock(int fd, int operation)
         self.assertFalse(self.started("second"))
         self.release("first")
         self.finish(first)
-        self.finish(second)
+        output = self.finish(second)
+        self.assertGreaterEqual(output.count("Waiting for Token...sample.txt\n"), 2)
 
     def test_fifo_replaced_after_path_check_is_rejected(self):
         # Compile the real daemon with a deterministic filesystem swap after

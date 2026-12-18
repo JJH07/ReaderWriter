@@ -246,14 +246,17 @@ static int request_edit(void)
             last_print = now;
         }
     }
-    while (!permission) {
-        if (receive_signal(0, 0) < 0)
-            return -1;
-        if (permission)
-            break;
+    /* Check for an immediate rejection first. A fast grant still needs the
+     * original first wait message unless we printed it during FIFO contention. */
+    if (!permission && receive_signal(0, 0) < 0)
+        return -1;
+    if (last_print == 0)
         waiting();
+    while (!permission) {
         if (!daemon_alive() || receive_signal(1, 0) < 0)
             return -1;
+        if (!permission)
+            waiting();
     }
     return 0;
 }

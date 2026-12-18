@@ -290,6 +290,12 @@ class OutputOrderTests(unittest.TestCase):
                                                destination, "yes\n", environment)
                         self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == completed + 1)
                         self.assertEqual(self.target.read_text(), "original\nedited\n")
+                        if binary == integration.CLIENT:
+                            # Redirected stdout keeps the wait in the parent's
+                            # buffer, after diff and before the final report.
+                            self.assertIn("Waiting for Token...sample.txt[TIME]\n"
+                                          "##[Modification Time]##\nThere was modification.\n",
+                                          self.normalize_times(output))
                         for label in labels.values():
                             self.assertIn(label, output)
                         orders.append(sorted(labels, key=lambda key: output.index(labels[key])))
@@ -330,7 +336,7 @@ class OutputOrderTests(unittest.TestCase):
             self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == before + 1)
             self.assertEqual(self.target.read_text(), "original\nedited\n")
             self.assertFalse(list(self.root.glob("temp??????")))
-            # Skip Vim's screen controls and scheduling-dependent waits.
+            # Skip Vim's screen controls when checking the report.
             # Each selected report must occur exactly once, in the original order.
             reports = (("-t", "##[Modification Time]##\nThere was modification.\n"),
                        ("-s", "##[File Size]##\nBefore modification : 9(bytes)\n"
@@ -346,7 +352,19 @@ class OutputOrderTests(unittest.TestCase):
             # The time preamble takes three lines. The read, blank line and
             # echoed confirmation in -rw take three more for this fixture.
             lines = (3 if "-t" in options else 0) + (3 if mode == "-rw" else 0)
-            return self.normalize_times("".join(output.splitlines(True)[:lines]))
+            prefix = self.normalize_times("".join(output.splitlines(True)[:lines]))
+            if binary == integration.CLIENT:
+                marker = "Waiting for Token...sample.txt"
+                if "-t" in options:
+                    marker += "[TIME]"
+                normalized = self.normalize_times(output)
+                if mode == "-w" or "-t" in options:
+                    self.assertTrue(normalized.startswith(prefix + marker + "\n"), output)
+                else:
+                    # Without -t the -rw wait has no newline. It stays in
+                    # stdout until the next report or normal process exit.
+                    self.assertTrue(normalized.endswith(marker + expected), output)
+            return prefix
 
         for count in range(len(flags) + 1):
             for options in combinations(flags, count):

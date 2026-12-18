@@ -77,14 +77,14 @@ ssu_vim FILE <-r|-w|-rw> [-t] [-s] [-d]
 
 ## 출력과 생성 파일
 
-원래의 주요 출력 문구를 유지합니다.
+`-w`로 실행하거나 `-rw`에서 `yes`를 입력하면 편집 권한이 바로 주어져도 `Waiting for Token...` 뒤에 파일명이 표시됩니다. 계속 기다리는 동안에는 문구가 반복됩니다. `-t`가 있으면 파일명 뒤에 시각과 줄바꿈이 붙습니다. `-t`가 없으면 `-w`에서만 줄을 바꾸므로 `-rw`의 대기 문구는 다음 출력과 붙어 보일 수 있습니다.
 
 출력 버퍼링도 원본 방식으로 유지합니다. 터미널에서는 시간 정보가 먼저 보이지만, `./ssu_vim sample.txt -r -t > out.txt`처럼 리다이렉션하면 파일 내용 뒤에 시간 정보가 기록됩니다. 편집 결과를 리다이렉션할 때는 자식 프로세스인 Vim·diff의 출력이 부모의 보고 문구보다 먼저 기록될 수 있습니다. 출력 문구를 재정렬하는 별도 옵션은 없습니다.
 
 ```text
 Daemon Process Initialization
 Would you like to modify 'sample.txt'? (yes/no) :
-Waiting for Token...
+Waiting for Token...sample.txt
 ##[Modification Time]##
 There was modification.
 ##[File Size]##
