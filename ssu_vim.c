@@ -21,7 +21,7 @@
 #define BIT_d 32
 #define FIFO_FILE "./tmp/fifo"
 
-static int bitset, temp_created, permission, edit_lock = -1;
+static int bitset, permission, edit_lock = -1, snapshot_fd = -1;
 static pid_t ofm;
 static char *filename, tempfile[] = "tempXXXXXX";
 static sigset_t signals, original_mask;
@@ -271,16 +271,61 @@ static int request_edit(void)
     return 0;
 }
 
+/* Keeping the descriptor open prevents inode reuse after a replacement. */
+static int same_entry(int fd, int directory, const char *name)
+{
+    struct stat opened, named;
+    if (fstat(fd, &opened) < 0 ||
+        fstatat(directory, name, &named, AT_SYMLINK_NOFOLLOW) < 0)
+        return 0;
+    if (opened.st_dev == named.st_dev && opened.st_ino == named.st_ino)
+        return 1;
+    errno = ESTALE;
+    return 0;
+}
+
+static int remove_snapshot(void)
+{
+    if (!same_entry(snapshot_fd, AT_FDCWD, tempfile))
+        return -1;
+
+    /* A check followed by unlink(tempfile) could remove a new arrival.
+     * Move the entry into a private directory and verify what moved. */
+    char stage[] = ".ssu-vim-XXXXXX";
+    if (mkdtemp(stage) == NULL)
+        return -1;
+    int dir = open(stage, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0)
+        return -1;
+    struct stat info;
+    if (fstat(dir, &info) < 0 || info.st_uid != geteuid() || (info.st_mode & 0077)) {
+        close(dir);
+        return -1;
+    }
+    int result = -1;
+    if (renameat2(AT_FDCWD, tempfile, dir, tempfile, RENAME_NOREPLACE) == 0) {
+        if (same_entry(snapshot_fd, dir, tempfile))
+            result = unlinkat(dir, tempfile, 0);
+        /* Never overwrite an entry that appeared while restoring a swap. */
+        if (result < 0 &&
+            renameat2(dir, tempfile, AT_FDCWD, tempfile, RENAME_NOREPLACE) < 0)
+            fprintf(stderr, "%s/%s: %s\n", stage, tempfile, strerror(errno));
+    }
+    if (!same_entry(dir, AT_FDCWD, stage) || rmdir(stage) < 0)
+        result = -1;
+    close(dir);
+    return result;
+}
+
 static int edit_file(int was_regular)
 {
     edit_lock = open("tmp", O_RDONLY | O_DIRECTORY);
     if (edit_lock < 0 || flock(edit_lock, LOCK_EX) < 0)
         return -1;
-    int output = mkstemp(tempfile);
+    int output = mkostemp(tempfile, O_CLOEXEC);
     if (output < 0)
         return -1;
-    temp_created = 1;
-    fcntl(output, F_SETFD, FD_CLOEXEC);
+    snapshot_fd = output;
     /* A regular file may have been replaced while we waited. Do not block
      * opening a FIFO or copy a device stream while holding the edit token.
      * Check the opened file, allowing a different regular file at this path. */
@@ -290,7 +335,6 @@ static int edit_file(int was_regular)
                       (fstat(input, &current) < 0 || !S_ISREG(current.st_mode)))) {
         if (input >= 0)
             close(input);
-        close(output);
         return -1;
     }
     char buffer[8192];
@@ -320,9 +364,14 @@ static int edit_file(int was_regular)
             break;
     }
     close(input);
-    if (close(output) < 0)
-        success = 0;
     if (!success)
+        return -1;
+    /* Pin the original file across Vim without leaking it into the editor. */
+    int pin = fcntl(output, F_DUPFD_CLOEXEC, 3);
+    if (pin < 0)
+        return -1;
+    snapshot_fd = pin;
+    if (close(output) < 0)
         return -1;
     pid_t child = fork();
     if (child < 0)
@@ -403,7 +452,7 @@ int main(int argc, char **argv)
     }
     if ((bitset & BIT_d) && changed) {
         printf("##[Compare with Previous File]##\n");
-        if (!temp_created) {
+        if (snapshot_fd < 0) {
             /* The file changed while the user declined -rw. Preserve the
              * missing-input diagnostic, but never pass an unrelated literal
              * tempXXXXXX entry to diff or remove it. */
@@ -412,6 +461,10 @@ int main(int argc, char **argv)
                 fprintf(stderr, "diff: %s: %s\n", tempfile, strerror(errno));
             return 0;
         }
+        if (!same_entry(snapshot_fd, AT_FDCWD, tempfile)) {
+            fprintf(stderr, "diff: %s: %s\n", tempfile, strerror(errno));
+            goto cleanup;
+        }
         pid_t child = fork();
         if (child < 0) {
             printf("fork() error");
@@ -419,7 +472,13 @@ int main(int argc, char **argv)
         }
         if (child == 0) {
             sigprocmask(SIG_SETMASK, &original_mask, NULL);
-            execl("/usr/bin/diff", "diff", tempfile, filename, (char *)NULL);
+            /* Resolve the operand through the pinned descriptor even if the
+             * public name changes after validation. Keep binary diff labels. */
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/fd/%d", snapshot_fd);
+            if (fcntl(snapshot_fd, F_SETFD, 0) < 0)
+                _exit(127);
+            execl("/usr/bin/diff", "diff", "--label", tempfile, path, filename, (char *)NULL);
             perror("execl(diff)");
             _exit(127);
         }
@@ -429,8 +488,12 @@ int main(int argc, char **argv)
     }
     result = 0;
 cleanup:
-    if (temp_created && unlink(tempfile) < 0)
-        result = 1;
+    if (snapshot_fd >= 0) {
+        if (remove_snapshot() < 0)
+            result = 1;
+        if (close(snapshot_fd) < 0)
+            result = 1;
+    }
     if (edit_lock >= 0)
         close(edit_lock);
     /* A vanished daemon cannot receive completion. Preserve the edit's

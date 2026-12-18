@@ -16,6 +16,7 @@ SERVER = str(ROOT / "ssu_ofm")
 CLIENT = str(ROOT / "ssu_vim")
 PRE24 = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
 PRE28 = "7c5088d447fea22d11cab8513abdc979f3eeb812"
+PRE29 = "b74033d455ea3dbc047ecb512863486b14834242"
 DAEMON_START = re.compile(
     r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
     r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
@@ -1339,20 +1340,23 @@ static int copy_log_test(const char *program, const char *name,
                             records.index(f"Finished Process ID : {later.pid}\n"))
 
     def test_diff_error_preserves_saved_edit_and_releases_successor(self):
+        if os.geteuid() == 0:
+            self.skipTest("Root can read a mode 000 snapshot")
         self.start_server()
-        first = self.spawn_client("diff-error", True, "-t", "-s", "-d")
+        env = dict(self.env, LC_ALL="C")
+        first = self.spawn_client("diff-error", True, "-t", "-s", "-d", env=env)
         self.wait_for(lambda: self.started("diff-error"))
         snapshots = list(self.root.glob("temp??????"))
         self.assertEqual(len(snapshots), 1)
         snapshot = snapshots[0]
         self.assertEqual(snapshot.read_text(), "original\n")
-        # Make the comparison operand unreadable while leaving its directory
-        # entry removable. Otherwise unlink failure could mask a lost diff error.
-        snapshot.unlink()
-        snapshot.symlink_to(self.root / "missing-comparison-source")
+        # Keep the original inode so the actual diff runs. A replacement
+        # must now be rejected before diff, independently of this failure.
+        snapshot.chmod(0)
         probe = subprocess.run(["/usr/bin/diff", str(snapshot), str(self.target)],
-                               capture_output=True, text=True, timeout=3)
+                               capture_output=True, text=True, timeout=3, env=env)
         self.assertEqual(probe.returncode, 2, probe.stderr)
+        self.assertIn("Permission denied", probe.stderr)
 
         successor = self.spawn_client("after-diff", True)
         self.wait_for(lambda: self.log.read_text().count("Requested Process ID") == 2)
@@ -1360,7 +1364,8 @@ static int copy_log_test(const char *program, const char *name,
         self.release("diff-error")
         stdout, stderr = first.communicate(timeout=8)
         self.assertEqual(first.returncode, 1, stdout + stderr)
-        self.assertIn(snapshot.name, stderr)
+        self.assertIn("diff: ", stderr)
+        self.assertIn("Permission denied", stderr)
         self.assertIn("There was modification.\n", stdout)
         self.assertIn("Before modification : 9(bytes)\n", stdout)
         self.assertIn("After modification : 20(bytes)\n", stdout)
@@ -1375,10 +1380,166 @@ static int copy_log_test(const char *program, const char *name,
         self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == 2)
         self.assertEqual(self.target.read_text(), "original\ndiff-error\nafter-diff\n")
         self.assertFalse(list(self.root.glob("temp??????")))
-        self.assertFalse((self.root / "missing-comparison-source").exists())
+        self.assertFalse(list(self.root.glob(".ssu-vim-*")))
         records = self.log.read_text()
         self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                         records.index(f"Finished Process ID : {successor.pid}\n"))
+
+    def test_pre29_snapshot_swap_compares_and_removes_replacement(self):
+        # Only the pinned pre-fix client sees this disposable test file.
+        source = subprocess.check_output(["git", "show", PRE29 + ":ssu_vim.c"],
+                                         cwd=ROOT, timeout=10)
+        previous = self.root / "before29"
+        subprocess.run(["gcc", "-std=c11", "-O2", "-x", "c", "-", "-o", str(previous)],
+                       input=source, check=True, timeout=20)
+        self.start_server()
+        first = self.spawn_client("before29", True, "-d", executable=str(previous))
+        self.wait_for(lambda: self.started("before29"))
+        snapshot, = self.root.glob("temp??????")
+        self.assertEqual(snapshot.read_bytes(), b"original\n")
+        other = self.root / "replacement"
+        other.write_bytes(b"unrelated\n")
+        other.replace(snapshot)
+        self.release("before29")
+        stdout = self.finish(first)
+        self.assertIn("1c1,2\n< unrelated\n---\n> original\n> before29\n", stdout)
+        self.assertFalse(os.path.lexists(snapshot))
+        self.assertEqual(self.target.read_bytes(), b"original\nbefore29\n")
+
+    def test_snapshot_swap_preserves_entries_and_releases_successor(self):
+        self.start_server()
+        other = self.root / "unrelated"
+        other.write_text("private content\n")
+        for index, kind in enumerate(("file", "link", "dangling", "fifo", "missing", "no-diff")):
+            with self.subTest(kind=kind):
+                self.target.write_text("original\n")
+                os.utime(self.target, (946684800, 946684800))
+                after = "after-" + kind
+                options = () if kind == "no-diff" else ("-s", "-d")
+                first = self.spawn_client(kind, True, *options)
+                self.wait_for(lambda: self.started(kind))
+                snapshot, = self.root.glob("temp??????")
+                self.assertEqual(snapshot.read_bytes(), b"original\n")
+                snapshot.unlink()
+                if kind in ("file", "no-diff"):
+                    snapshot.write_text("private content\n")
+                elif kind in ("link", "dangling"):
+                    snapshot.symlink_to(other if kind == "link" else self.root / "absent")
+                elif kind == "fifo":
+                    os.mkfifo(snapshot)
+                before = snapshot.lstat() if kind != "missing" else None
+                successor = self.spawn_client(after, True)
+                self.wait_for(lambda: self.log.read_text().count("Requested Process ID")
+                              == 2 * (index + 1))
+                self.assertFalse(self.started(after))
+                self.release(kind)
+                stdout, stderr = first.communicate(timeout=8)
+                self.assertEqual(first.returncode, 1, stdout + stderr)
+                self.assertNotIn("private content", stdout + stderr)
+                if options:
+                    self.assertIn("##[File Size]##\n", stdout)
+                    self.assertTrue(stdout.endswith("##[Compare with Previous File]##\n"), stdout)
+                    self.assertIn("diff: " + snapshot.name + ":", stderr)
+                else:
+                    self.assertNotIn("##[Compare", stdout)
+                self.wait_for(lambda: self.started(after))
+                self.assertEqual(self.target.read_text(), f"original\n{kind}\n")
+                self.release(after)
+                self.finish(successor)
+                self.wait_for(lambda: f"Finished Process ID : {successor.pid}\n" in self.log.read_text())
+                records = self.log.read_text()
+                self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
+                                records.index(f"Finished Process ID : {successor.pid}\n"))
+                self.assertEqual(self.target.read_text(), f"original\n{kind}\n{after}\n")
+                if before is not None:
+                    self.assertTrue(os.path.samestat(before, snapshot.lstat()))
+                    if kind in ("file", "no-diff"):
+                        self.assertEqual(snapshot.read_text(), "private content\n")
+                    if kind in ("link", "dangling"):
+                        self.assertEqual(snapshot.readlink(), other if kind == "link" else self.root / "absent")
+                    snapshot.unlink()
+                self.assertFalse(os.path.lexists(snapshot))
+                self.assertEqual(other.read_text(), "private content\n")
+                self.assertFalse(list(self.root.glob("temp??????")))
+                self.assertFalse(list(self.root.glob(".ssu-vim-*")))
+
+    def test_snapshot_swap_after_validation(self):
+        # Change the public path at two exact boundaries in a test-only build.
+        # The product has no test switches, additional source or runtime hook.
+        source = self.root / "swap.c"
+        source.write_text(r'''
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+static pid_t scheduled_fork(void);
+static int scheduled_move(int, const char *, int, const char *, unsigned int);
+#define fork scheduled_fork
+#define renameat2 scheduled_move
+#include "ssu_vim.c"
+#undef renameat2
+#undef fork
+static pid_t scheduled_fork(void)
+{
+    static int forks;
+    if (++forks == 2 && access("before-diff", F_OK) == 0 &&
+        rename("before-diff", tempfile) < 0)
+        _exit(90);
+    return fork();
+}
+static int scheduled_move(int from, const char *name, int to, const char *dest,
+                          unsigned int flags)
+{
+    if (from == AT_FDCWD && access("before-move", F_OK) == 0 &&
+        rename("before-move", name) < 0)
+        _exit(91);
+    return renameat2(from, name, to, dest, flags);
+}
+''')
+        binary = self.root / "swap"
+        command = [os.environ.get("TEST_CC", "gcc"), "-std=c11", "-Wall", "-Wextra",
+                   "-Wpedantic", "-Werror", "-O1", "-g"]
+        if os.environ.get("TEST_SANITIZE") == "true":
+            command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                        "-fno-pie", "-no-pie"]
+        subprocess.run([*command, "-I", str(ROOT), str(source), "-o", str(binary)],
+                       check=True, timeout=20)
+        self.start_server()
+        for label in ("before-diff", "before-move"):
+            with self.subTest(label=label):
+                self.target.write_bytes(b"original\n")
+                os.utime(self.target, (946684800, 946684800))
+                other = self.root / label
+                other.write_bytes(b"private content\n")
+                expected = other.stat()
+                client = self.spawn_client(label, True, "-d", executable=binary)
+                self.wait_for(lambda: self.started(label))
+                snapshot, = self.root.glob("temp??????")
+                self.release(label)
+                stdout, stderr = client.communicate(timeout=8)
+                self.assertEqual(client.returncode, 1, stdout + stderr)
+                self.assertNotIn("private content", stdout + stderr)
+                self.assertIn(f"1a2\n> {label}\n", stdout)
+                self.assertFalse(other.exists())
+                self.assertTrue(os.path.samestat(expected, snapshot.lstat()))
+                self.assertEqual(snapshot.read_bytes(), b"private content\n")
+                self.assertEqual(self.target.read_text(), f"original\n{label}\n")
+                self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
+                self.assertFalse(list(self.root.glob(".ssu-vim-*")))
+                snapshot.unlink()
+
+    def test_snapshot_binary_diff_keeps_original_filename(self):
+        self.start_server()
+        self.target.write_bytes(b"original\x00data\n")
+        os.utime(self.target, (946684800, 946684800))
+        client = self.spawn_client("binary", True, "-d", env=dict(self.env, LC_ALL="C"))
+        self.wait_for(lambda: self.started("binary"))
+        snapshot, = self.root.glob("temp??????")
+        self.release("binary")
+        stdout = self.finish(client)
+        self.assertIn(f"Binary files {snapshot.name} and sample.txt differ\n", stdout)
+        self.assertNotIn("/proc/self/fd/", stdout)
+        self.assertFalse(os.path.lexists(snapshot))
+        self.assertFalse(list(self.root.glob(".ssu-vim-*")))
 
     def test_dead_waiter_does_not_stall_queue(self):
         self.start_server()
