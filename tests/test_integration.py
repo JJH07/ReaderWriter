@@ -126,7 +126,7 @@ class OriginalContractTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Timed out waiting for test condition")
 
-    def start_server(self, *options, executable=SERVER, target="sample.txt"):
+    def start_server(self, *options, executable=SERVER, target="sample.txt", env=None):
         directory = self.root
         if "-p" in options:
             directory /= options[options.index("-p") + 1]
@@ -134,7 +134,7 @@ class OriginalContractTests(unittest.TestCase):
         # The daemon appends to an existing log. Only this launch can prove readiness.
         offset = self.log.stat().st_size if self.log.exists() else 0
         result = subprocess.run([executable, target, *options], cwd=self.root,
-                                env=self.env, text=True, capture_output=True, timeout=8)
+                                env=env or self.env, text=True, capture_output=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "Daemon Process Initialization\n")
         self.assertTrue(self.log.exists(), "Daemon did not create its log")
@@ -1564,6 +1564,123 @@ static int scheduled_flock(int fd, int operation)
 
     def test_mixed_burst_zero_queue(self):
         self.check_mixed_burst(0, "-n", "0")
+
+    def reject_resource_probe(self):
+        result = self.run_client("-w", target="other")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(result.stdout.endswith("Can't Manage File(other) : Incorrect ofm filename\n"),
+                        result.stdout)
+
+    def run_resource_edit(self, label, mode, hold):
+        import errno
+        import pty
+        import select
+
+        master, slave = pty.openpty()
+        try:
+            env = dict(self.env, CASE_LABEL=label, CASE_GATE="1" if hold else "0")
+            try:
+                client = subprocess.Popen([CLIENT, "sample.txt", mode], cwd=self.root,
+                                          env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                                          text=True, start_new_session=True)
+                self.clients.append(client)
+            finally:
+                os.close(slave)
+            if hold:
+                self.wait_for(lambda: self.started(label))
+                # With -n 0 the daemon must open and close its preview pipe
+                # for every invalid request while this editor owns the file.
+                for _ in range(15):
+                    self.reject_resource_probe()
+                self.release(label)
+
+            output = bytearray()
+            answered = False
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], 0.1)[0]:
+                    continue
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if mode == "-rw" and not answered and b"(yes/no) : " in output:
+                    os.write(master, b"yes\n")
+                    answered = True
+            _, stderr = client.communicate(timeout=3)
+            self.clients.remove(client)
+            self.assertEqual(client.returncode, 0, (label, output, stderr))
+            self.assertEqual(stderr, "")
+            self.assertEqual(answered, mode == "-rw")
+            (self.root / ("started-" + label)).unlink()
+            if hold:
+                (self.root / ("gate-" + label)).unlink()
+            return str(client.pid)
+        finally:
+            os.close(master)
+
+    def test_repeated_edits_keep_daemon_resources_bounded(self):
+        started = time.monotonic()
+        environment = dict(self.env)
+        sanitized = os.environ.get("TEST_SANITIZE") == "true"
+        if sanitized:
+            # Bound ASan's cache of already freed blocks for this daemon only.
+            options = environment.get("ASAN_OPTIONS", "")
+            environment["ASAN_OPTIONS"] = (options + ":quarantine_size_mb=1").lstrip(":")
+        self.start_server("-n", "0", "-l", "-t", "-id", "-p", "logs", env=environment)
+        other = self.root / "other"
+        other.write_text("other\n")
+        proc = Path(f"/proc/{self.daemon}")
+        children = proc / "task" / str(self.daemon) / "children"
+
+        def descriptors():
+            return {fd.name: os.readlink(fd) for fd in (proc / "fd").iterdir()}
+
+        original_fds = descriptors()
+        samples = []
+        pids = []
+        expected = ["original"]
+        for batch in range(32):
+            for index in range(16):
+                label = f"r{batch:02d}-{index:02d}"
+                mode = "-w" if index % 2 == 0 else "-rw"
+                pids.append(self.run_resource_edit(label, mode, hold=index == 0))
+                expected.append(label)
+
+            # Completion is logged before cp runs. A later response proves
+            # the daemon has returned from its synchronous backup and waitpid.
+            self.wait_for(lambda: f"Finished Process ID : {pids[-1]}\n" in self.log.read_text())
+            self.reject_resource_probe()
+            self.assertTrue(self.process_alive(self.daemon))
+            self.assertEqual(children.read_text().strip(), "")
+            self.assertEqual(descriptors(), original_fds)
+            self.assertFalse(list(self.root.glob("temp??????")))
+            self.assertFalse(list(self.log.parent.glob(".ssu_log.*")))
+            records = self.log.read_text()
+            self.assertEqual(re.findall(r"Requested Process ID : (\d+),", records), pids)
+            self.assertEqual(re.findall(r"Finished Process ID : (\d+)", records), pids)
+            self.assertEqual(self.target.read_text().splitlines(), expected)
+            self.assertEqual(other.read_text(), "other\n")
+            self.assertTrue(any(p.name.startswith("[") and p.read_bytes() == self.log.read_bytes()
+                                for p in self.log.parent.iterdir()))
+            rollup = (proc / "smaps_rollup").read_text()
+            samples.append(int(re.search(r"^Rss:\s+(\d+) kB$", rollup, re.M).group(1)))
+
+        # Allow for initial library and allocator caches. Compare every
+        # later checkpoint to the high point of the first four batches.
+        warm = max(samples[:4])
+        growth = max(samples) - warm
+        print(f"\nResource check: edits={len(pids)} rejects={len(pids)} "
+              f"checkpoints={len(samples)} fds={len(original_fds)} children=0 "
+              f"rss_kib={samples} growth_kib={growth} seconds={time.monotonic()-started:.1f}",
+              flush=True)
+        self.assertLessEqual(growth, 8192 if sanitized else 1024, samples)
 
     def test_default_wait_has_no_thirty_second_limit(self):
         self.start_server()
