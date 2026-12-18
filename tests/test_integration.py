@@ -14,6 +14,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = str(ROOT / "ssu_ofm")
 CLIENT = str(ROOT / "ssu_vim")
+PRE24 = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
+PRE28 = "7c5088d447fea22d11cab8513abdc979f3eeb812"
 DAEMON_START = re.compile(
     r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
     r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
@@ -126,14 +128,20 @@ class OriginalContractTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Timed out waiting for test condition")
 
-    def start_server(self, *options, executable=SERVER, target="sample.txt", env=None):
+    def start_server(self, *options, executable=SERVER, target="sample.txt", env=None,
+                     ignore_sigchld=False):
         directory = self.root
         if "-p" in options:
             directory /= options[options.index("-p") + 1]
         self.log = directory / "ssu_log.txt"
         # The daemon appends to an existing log. Only this launch can prove readiness.
         offset = self.log.stat().st_size if self.log.exists() else 0
+
+        def ignore_children():
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
         result = subprocess.run([executable, target, *options], cwd=self.root,
+                                preexec_fn=ignore_children if ignore_sigchld else None,
                                 env=env or self.env, text=True, capture_output=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "Daemon Process Initialization\n")
@@ -654,8 +662,9 @@ class OriginalContractTests(unittest.TestCase):
         self.check_recovered_backup(client, "edited", "original\nedited\n")
         self.assertNotIn("Requested Process ID", self.log.read_text())
 
-    def queued_log_clients(self, executable=SERVER):
-        self.start_server("-l", "-t", "-p", "logs", executable=executable)
+    def queued_log_clients(self, executable=SERVER, *, ignore_sigchld=False):
+        self.start_server("-l", "-t", "-p", "logs", executable=executable,
+                          ignore_sigchld=ignore_sigchld)
         first = self.spawn_client("first", True, "-t", "-s", "-d")
         self.wait_for(lambda: self.started("first"))
         second = self.spawn_client("second", True)
@@ -698,11 +707,10 @@ class OriginalContractTests(unittest.TestCase):
         self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                         records.index(f"Finished Process ID : {second.pid}\n"))
 
-    def log_test_daemon(self, *, baseline, limit_copy=False):
+    def log_test_daemon(self, *, revision=None, limit_copy=False):
         build = self.root / "log-test"
         build.mkdir()
-        if baseline:
-            revision = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
+        if revision is not None:
             code = subprocess.check_output(["git", "show", revision + ":ssu_ofm.c"],
                                            cwd=ROOT, timeout=10)
         else:
@@ -744,6 +752,39 @@ static int copy_log_test(const char *program, const char *name,
         subprocess.run([*command, str(source), "-o", str(executable)], check=True, timeout=20)
         return str(executable)
 
+    def check_backup_after_ignored_sigchld(self, *, baseline):
+        server = self.log_test_daemon(revision=PRE28) if baseline else SERVER
+        self.start_server("-l", "-p", "logs", executable=server, ignore_sigchld=True)
+        proc = Path(f"/proc/{self.daemon}")
+        status = (proc / "status").read_text()
+        ignored = int(re.search(r"^SigIgn:\s+([a-f0-9]+)", status, re.M)[1], 16)
+        self.assertEqual(bool(ignored & (1 << (signal.SIGCHLD - 1))), baseline)
+        (self.root / "other").write_text("keep\n")
+        client = self.spawn_client("edited")
+        self.finish(client)
+        self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
+        # Completion is logged before cp. Wait for the daemon to serve another
+        # request before checking either the presence or absence of a backup.
+        self.reject_resource_probe()
+        self.assertEqual(self.target.read_text(), "original\nedited\n")
+        self.assertEqual((proc / "task" / str(self.daemon) / "children").read_text().strip(), "")
+        self.assertEqual(self.log.read_text(),
+                         f"<<Daemon Process Initialized with pid : {self.daemon}>>\n"
+                         "Initialized with Default Value : 16\n"
+                         f"Requested Process ID : {client.pid}, Requested Filename : sample.txt\n"
+                         f"Finished Process ID : {client.pid}\n")
+        backups = [p for p in self.log.parent.iterdir() if p != self.log]
+        self.assertEqual(len(backups), 0 if baseline else 1)
+        if not baseline:
+            self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")
+            self.assertEqual(backups[0].read_bytes(), self.log.read_bytes())
+
+    def test_pre28_ignored_sigchld_loses_daemon_backup(self):
+        self.check_backup_after_ignored_sigchld(baseline=True)
+
+    def test_ignored_sigchld_preserves_daemon_backup(self):
+        self.check_backup_after_ignored_sigchld(baseline=False)
+
     def test_partial_request_keeps_next_record_separate(self):
         self.start_server("-l", "-id", "-p", "logs")
         before = self.log.read_bytes()
@@ -756,7 +797,7 @@ static int copy_log_test(const char *program, const char *name,
                          f"Finished Process ID : {client.pid}\n".encode())
 
     def check_partial_completion(self, *, baseline):
-        server = self.log_test_daemon(baseline=True) if baseline else SERVER
+        server = self.log_test_daemon(revision=PRE24) if baseline else SERVER
         first, second = self.queued_log_clients(server)
         before = self.log.read_bytes()
         with self.limit_log_growth(extra=31):
@@ -782,9 +823,9 @@ static int copy_log_test(const char *program, const char *name,
     def test_partial_completion_keeps_next_record_separate(self):
         self.check_partial_completion(baseline=False)
 
-    def check_interrupted_copy(self, *, baseline, existing):
-        server = self.log_test_daemon(baseline=baseline, limit_copy=True)
-        first, second = self.queued_log_clients(server)
+    def check_interrupted_copy(self, *, baseline, existing, ignore_sigchld=False):
+        server = self.log_test_daemon(revision=PRE24 if baseline else None, limit_copy=True)
+        first, second = self.queued_log_clients(server, ignore_sigchld=ignore_sigchld)
         backup = self.log.parent / "[2000-01-01 00:00:00]"
         before = self.log.read_bytes()
         if existing:
@@ -813,6 +854,9 @@ static int copy_log_test(const char *program, const char *name,
 
     def test_interrupted_copy_preserves_existing_backup(self):
         self.check_interrupted_copy(baseline=False, existing=True)
+
+    def test_ignored_sigchld_interrupted_copy_preserves_backup_and_recovers(self):
+        self.check_interrupted_copy(baseline=False, existing=True, ignore_sigchld=True)
 
     def test_interrupted_copy_leaves_no_new_backup(self):
         self.check_interrupted_copy(baseline=False, existing=False)

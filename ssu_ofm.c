@@ -454,6 +454,9 @@ static int ssu_daemon_init(void)
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
+    /* An inherited SIG_IGN would discard cp's status before waitpid. */
+    if ((bitset & BIT_l) && signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        _exit(1);
     /* A log file size limit must fail the write, not kill the queue. */
     if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
         _exit(1);
