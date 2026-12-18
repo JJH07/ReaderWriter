@@ -120,6 +120,117 @@ class OutputOrderTests(unittest.TestCase):
         self.assertFalse((self.root / "ssu_log.txt").exists())
         self.assertFalse(list((self.root / "logs").iterdir()))
 
+    @contextmanager
+    def piped_daemon(self, binary, *options, prepare_tmp=False):
+        # Reap even an original daemon that exits before its PID is logged.
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, self.reap_server():
+            work = Path(directory)
+            (work / "sample.txt").write_bytes(b"original\n")
+            if prepare_tmp:
+                (work / "tmp").mkdir()
+            children = Path(f"/proc/self/task/{os.getpid()}/children")
+            prior = set(children.read_text().split())
+            result = subprocess.run([binary, "sample.txt", *options], cwd=work,
+                                    env=dict(self.env, LC_ALL="C"), input=b"",
+                                    capture_output=True, timeout=8)
+            adopted = set(children.read_text().split()) - prior
+            self.assertLessEqual(len(adopted), 1)
+            self.daemon = int(adopted.pop()) if adopted else None
+            try:
+                yield work, (result.returncode, result.stdout, result.stderr)
+            finally:
+                # The original creates tmp without directory search permission.
+                if (work / "tmp").is_dir():
+                    (work / "tmp").chmod(0o700)
+
+    def check_failed_daemon(self):
+        self.assertIsNotNone(self.daemon)
+        self.wait_for(lambda: not self.process_alive(self.daemon))
+        status = os.waitid(os.P_PID, self.daemon, os.WEXITED | os.WNOWAIT)
+        self.assertEqual((status.si_code, status.si_status), (os.CLD_EXITED, 1))
+
+    def check_open_fifo(self, work):
+        self.assertIsNotNone(self.daemon)
+        fifo = work / "tmp/fifo"
+
+        def ready():
+            try:
+                return fifo.is_fifo() and any(os.readlink(fd) == str(fifo)
+                                             for fd in Path(f"/proc/{self.daemon}/fd").iterdir())
+            except OSError:
+                return False
+
+        self.wait_for(ready)
+
+    def test_daemon_launch_without_tmp(self):
+        original = self.historical_program(ORIGINAL, "ssu_ofm")
+        with self.piped_daemon(original) as (work, expected):
+            self.assertEqual(expected, (0, b"Daemon Process Initialization\n", b""))
+            tmp = work / "tmp"
+            self.wait_for(tmp.exists)
+            self.assertEqual(tmp.stat().st_mode & 0o111, 0)
+            if os.access(tmp, os.X_OK):  # Privileged processes can bypass mode bits.
+                self.check_open_fifo(work)
+            else:
+                self.check_failed_daemon()
+        with self.piped_daemon(integration.SERVER) as (work, actual):
+            self.assertEqual(actual, expected)
+            self.assertTrue(os.access(work / "tmp", os.X_OK))
+            self.check_open_fifo(work)
+            self.assertEqual((work / "ssu_log.txt").read_text(),
+                             f"<<Daemon Process Initialized with pid : {self.daemon}>>\n"
+                             "Initialized with Default Value : 16\n")
+
+    def test_daemon_launch_missing_log_parent(self):
+        original = self.historical_program(ORIGINAL, "ssu_ofm")
+        for binary in (original, integration.SERVER):
+            launch = self.piped_daemon(binary, "-p", "missing/logs")
+            with self.subTest(binary=binary), launch as (work, result):
+                if binary == original:
+                    self.assertEqual(result, (0, b"Daemon Process Initialization\n", b""))
+                    self.check_failed_daemon()
+                else:
+                    self.assertEqual(result, (1, b"", b"mkdir: No such file or directory\n"))
+                    self.assertIsNone(self.daemon)
+                self.assertEqual(list(work.iterdir()), [work / "sample.txt"])
+                self.assertEqual((work / "sample.txt").read_bytes(), b"original\n")
+
+    def test_daemon_launch_first_piped_backup(self):
+        original = self.historical_program(ORIGINAL, "ssu_ofm")
+        args = ("-l", "-t", "-id", "-n", "2", "-p", "logs")
+        for binary in (original, integration.SERVER):
+            launch = self.piped_daemon(binary, *args, prepare_tmp=True)
+            with self.subTest(binary=binary), launch as (work, result):
+                self.assertEqual(result, (0, b"Daemon Process Initialization\n", b""))
+                self.check_open_fifo(work)
+                # Use the same client for both daemons to isolate log buffering.
+                client = subprocess.Popen([integration.CLIENT, "sample.txt", "-w"], cwd=work,
+                                          env=self.editing_environment(), start_new_session=True,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.clients.append(client)
+                self.log = work / "logs/ssu_log.txt"
+                self.finish(client)
+                self.assertEqual((work / "sample.txt").read_bytes(), b"original\nedited\n")
+                children = Path(f"/proc/{self.daemon}/task/{self.daemon}/children")
+                self.wait_for(lambda: any(p.name.startswith("[") for p in self.log.parent.iterdir())
+                              and not children.read_text().strip())
+                copies = [p for p in self.log.parent.iterdir() if p != self.log]
+                self.assertEqual(len(copies), 1)
+                self.assertEqual(self.normalize_times(copies[0].name), "[TIME]")
+                records = self.log.read_bytes()
+                self.assertEqual(copies[0].read_bytes(), records)
+                if binary == original:
+                    self.assertEqual(records, b"")
+                else:
+                    lines = self.normalize_times(records.decode()).splitlines()
+                    self.assertEqual(len(lines), 5)
+                    self.assertEqual(lines[0], f"[TIME] <<Daemon Process Initialized with pid : {self.daemon}>>")
+                    self.assertEqual(lines[1], "Initialized with Default Value : 2")
+                    self.assertEqual(lines[2], f"[TIME] Requested Process ID : {client.pid}, "
+                                     "Requested Filename : sample.txt")
+                    self.assertRegex(lines[3], r"^User : .+, UID : \d+, GID : \d+$")
+                    self.assertEqual(lines[4], f"[TIME] Finished Process ID : {client.pid}")
+
     def queue_startup(self, binary, args):
         # The original flushes its startup log only for terminal stdout and
         # cannot traverse the tmp directory it would create with mode 0666.
