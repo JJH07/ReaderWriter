@@ -64,10 +64,21 @@ static int probe_log_directory(const char *dir)
     return faccessat(AT_FDCWD, slash ? path : ".", W_OK | X_OK, AT_EACCESS);
 }
 
+static int invalid_option(int error)
+{
+    errno = error;
+    perror("Invalid Daemon Option\n");
+    return -1;
+}
+
 static int parse(int argc, char **argv)
 {
+    /* The original syntax errors reported success unless an earlier
+     * mkdir had encountered an existing directory. Keep newer bounds
+     * checks separate from these legacy diagnostics. */
+    int option_errno = 0;
     if (argc < 2)
-        goto invalid;
+        return invalid_option(EINVAL);
     filename = argv[1];
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "-l") == 0)
@@ -78,22 +89,22 @@ static int parse(int argc, char **argv)
             bitset |= BIT_id;
         else if (strcmp(argv[i], "-n") == 0) {
             if (++i >= argc)
-                goto invalid;
+                return invalid_option(option_errno);
             char *end;
             errno = 0;
             long count = strtol(argv[i], &end, 10);
             if (errno || end == argv[i] || *end || count < 0 || count > INT_MAX)
-                goto invalid;
+                return invalid_option(EINVAL);
             queuesize = (int)count;
             bitset |= BIT_n;
         } else if (strcmp(argv[i], "-p") == 0) {
             if (++i >= argc)
-                goto invalid;
+                return invalid_option(option_errno);
             directory = argv[i];
             bitset |= BIT_p;
             int count = snprintf(logPath, sizeof(logPath), "./%s/ssu_log.txt", directory);
             if (count < 0)
-                goto invalid;
+                return invalid_option(EINVAL);
             int too_long = (size_t)count >= sizeof(logPath);
             int status = too_long ? probe_log_directory(directory) : mkdir(directory, 0777);
             if (status < 0 && errno != EEXIST) {
@@ -101,16 +112,14 @@ static int parse(int argc, char **argv)
                 return -1;
             }
             if (too_long)
-                goto invalid;
+                return invalid_option(EINVAL);
+            if (status < 0)
+                option_errno = EEXIST;
         } else {
-            goto invalid;
+            return invalid_option(option_errno);
         }
     }
     return 0;
-invalid:
-    errno = EINVAL;
-    perror("Invalid Daemon Option\n");
-    return -1;
 }
 
 static int alive(pid_t pid)

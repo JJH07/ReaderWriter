@@ -48,14 +48,11 @@ static int daemon_alive(void)
     return kill(ofm, 0) == 0 && !is_zombie(ofm);
 }
 
-static int parse(int argc, char **argv)
+static const char *parse_options(int argc, char **argv)
 {
     if (argc < 3 || (strcmp(argv[2], "-r") != 0 && strcmp(argv[2], "-w") != 0 &&
-                     strcmp(argv[2], "-rw") != 0)) {
-        errno = EINVAL;
-        perror("Read / Write option error. Available = < -r | -w | -rw >\n");
-        return -1;
-    }
+                     strcmp(argv[2], "-rw") != 0))
+        return "Read / Write option error. Available = < -r | -w | -rw >\n";
     filename = argv[1];
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "-r") == 0)
@@ -70,24 +67,30 @@ static int parse(int argc, char **argv)
             bitset |= BIT_s;
         else if (strcmp(argv[i], "-d") == 0)
             bitset |= BIT_d;
-        else {
-            errno = EINVAL;
-            perror("Option error. AVAILABLE = < [-r | -w | -rw] | -t | -s | -d >\n");
-            return -1;
-        }
+        else
+            return "Option error. AVAILABLE = < [-r | -w | -rw] | -t | -s | -d >\n";
     }
-    if (!!(bitset & BIT_r) + !!(bitset & BIT_w) + !!(bitset & BIT_rw) > 1) {
-        errno = EINVAL;
-        perror("THERE IS MORE THAN 1 READ/WRITE OPTION.\n VALID = ONLY ONE OF < -r | -w | -rw >");
-        return -1;
-    }
+    if (!!(bitset & BIT_r) + !!(bitset & BIT_w) + !!(bitset & BIT_rw) > 1)
+        return "THERE IS MORE THAN 1 READ/WRITE OPTION.\n VALID = ONLY ONE OF < -r | -w | -rw >";
+    return NULL;
+}
+
+static int parse(int argc, char **argv)
+{
+    const char *error = parse_options(argc, argv);
     /* Keep the original process discovery, without trusting a failed read. */
+    if (error)
+        errno = 0;
     FILE *stream = popen("ps -C ssu_ofm", "r");
     if (stream != NULL) {
         char buffer[256];
         if (fgets(buffer, sizeof(buffer), stream) != NULL) {
             int pid;
             while (fscanf(stream, "%d", &pid) == 1) {
+                /* Original diagnostics followed pclose with the first PID's
+                 * remaining columns still buffered, even for a stale PID. */
+                if (error)
+                    break;
                 if (pid > 0) {
                     /* A process can disappear after ps captured its PID.
                      * Permission errors alone do not mean it has exited. */
@@ -101,6 +104,13 @@ static int parse(int argc, char **argv)
             }
         }
         pclose(stream);
+    }
+    if (error) {
+        /* With just a filename the original dereferenced a missing mode. */
+        if (argc == 2)
+            errno = EINVAL;
+        perror(error);
+        return -1;
     }
     return 0;
 }

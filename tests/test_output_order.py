@@ -1,4 +1,4 @@
-"""Compare stdio ordering with the unmodified, pinned original client."""
+"""Compare output and diagnostics with the unmodified, pinned originals."""
 from contextlib import contextmanager
 import errno
 import fcntl
@@ -16,6 +16,7 @@ import test_integration as integration
 
 ORIGINAL = "a2dbeb73c1d2b5e7a58cf536b27dd4c40497d3e0"
 PRE_CANCEL = "bf45a94670e7f2f8823bd82cf952962e37d0315f"
+PRE_OPTIONS = "f463196e25179f98b9a392a7108f8ceb9586ef9d"
 
 
 class OutputOrderTests(unittest.TestCase):
@@ -35,10 +36,13 @@ class OutputOrderTests(unittest.TestCase):
         return self.historical_client(ORIGINAL)
 
     def historical_client(self, revision):
-        binary = self.root / ("client-" + revision[:8])
+        return self.historical_program(revision, "ssu_vim")
+
+    def historical_program(self, revision, program):
+        binary = self.root / (program + "-" + revision[:8])
         if not binary.exists():
-            source = subprocess.run(["git", "show", revision + ":ssu_vim.c"],
-                                    cwd=integration.ROOT, capture_output=True, check=True).stdout
+            source = subprocess.check_output(["git", "show", f"{revision}:{program}.c"],
+                                             cwd=integration.ROOT, timeout=10)
             path = binary.with_suffix(".c")
             path.write_bytes(source)
             # The original contains known warnings/unsafe signal code. Build
@@ -47,6 +51,70 @@ class OutputOrderTests(unittest.TestCase):
                                    capture_output=True, text=True, timeout=20)
             self.assertEqual(built.returncode, 0, built.stderr)
         return str(binary)
+
+    def option_diagnostic(self, binary, args, env):
+        result = subprocess.run([binary, *args], cwd=self.root, env=env,
+                                input=b"", capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, b"")
+        return result.stderr
+
+    def test_client_option_diagnostics_match_original(self):
+        original = self.original_client()
+        previous = self.historical_client(PRE_OPTIONS)
+        self.start_server()
+        records = self.log.read_bytes()
+        env = dict(self.editing_environment(), LC_ALL="C")
+        mode = b"Read / Write option error. Available = < -r | -w | -rw >\n"
+        unknown = b"Option error. AVAILABLE = < [-r | -w | -rw] | -t | -s | -d >\n"
+        conflict = b"THERE IS MORE THAN 1 READ/WRITE OPTION.\n VALID = ONLY ONE OF < -r | -w | -rw >"
+        for has_pid in (True, False):
+            if not has_pid:
+                # A normal ps header with no matching process, regardless of
+                # unrelated processes or zombies on the test machine.
+                (self.root / "lookup" / "ps").write_text(
+                    "#!/bin/sh\nprintf 'PID TTY TIME CMD\\n'\nexit 1\n")
+            for args, prefix in (
+                ([], mode), (["sample.txt", "-s"], mode),
+                (["sample.txt", "-t", "-r"], mode), (["sample.txt", "-r", "-x"], unknown),
+                (["sample.txt", "-rw", "-w", "-x"], unknown),
+                (["sample.txt", "-r", "-w"], conflict),
+                (["sample.txt", "-w", "-rw"], conflict),
+                (["sample.txt", "-rw", "-r"], conflict),
+            ):
+                with self.subTest(has_pid=has_pid, args=args):
+                    expected = self.option_diagnostic(original, args, env)
+                    self.assertEqual(expected, prefix + (b": Illegal seek\n" if has_pid else b": Success\n"))
+                    self.assertEqual(self.option_diagnostic(previous, args, env),
+                                     prefix + b": Invalid argument\n")
+                    self.assertEqual(self.option_diagnostic(integration.CLIENT, args, env), expected)
+            # A filename alone used to dereference NULL. Do not run the original.
+            self.assertEqual(self.option_diagnostic(integration.CLIENT, ["sample.txt"], env),
+                             mode + b": Invalid argument\n")
+        self.assertEqual(self.target.read_bytes(), b"original\n")
+        self.assertEqual(self.log.read_bytes(), records)
+        self.assertFalse(self.started("edited"))
+
+    def test_daemon_option_diagnostics_match_original(self):
+        original = self.historical_program(ORIGINAL, "ssu_ofm")
+        previous = self.historical_program(PRE_OPTIONS, "ssu_ofm")
+        env = dict(self.env, LC_ALL="C")
+        (self.root / "logs").mkdir()
+        prefix = b"Invalid Daemon Option\n: "
+        for options in (["-x"], ["-n"], ["-p"], ["-id", "-t", "-n", "2", "-x"],
+                        ["-p", "logs", "-x"], ["-p", "logs", "-n", "2", "-p"],
+                        ["-p", "logs", "-n"]):
+            with self.subTest(options=options):
+                args = ["sample.txt", *options]
+                expected = self.option_diagnostic(original, args, env)
+                self.assertEqual(expected, prefix + (b"File exists\n" if "logs" in options else b"Success\n"))
+                self.assertEqual(self.option_diagnostic(previous, args, env), prefix + b"Invalid argument\n")
+                self.assertEqual(self.option_diagnostic(integration.SERVER, args, env), expected)
+        for args in ([], ["sample.txt", "-p", "logs", "-n", "1x"]):
+            self.assertEqual(self.option_diagnostic(integration.SERVER, args, env), prefix + b"Invalid argument\n")
+        self.assertFalse((self.root / "tmp").exists())
+        self.assertFalse((self.root / "ssu_log.txt").exists())
+        self.assertFalse(list((self.root / "logs").iterdir()))
 
     @staticmethod
     def normalize_times(output):
