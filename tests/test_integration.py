@@ -591,19 +591,23 @@ class OriginalContractTests(unittest.TestCase):
         self.wait_for(lambda: "Finished Process ID" in self.log.read_text())
         self.assertIn(f"User : {user.pw_name}, UID : {user.pw_uid}, GID : {user.pw_gid}\n", self.log.read_text())
         self.assertRegex(self.log.read_text(), r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] Requested Process ID : \d+, Requested Filename : sample.txt")
-        self.wait_for(lambda: len(list(self.log.parent.iterdir())) > 1)
+        self.wait_for_backup_name()
         backups = [p for p in self.log.parent.iterdir() if p.name != "ssu_log.txt"]
         self.assertEqual(len(backups), 1)
         self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")
         self.assertIn("Finished Process ID", backups[0].read_text())
 
+    def wait_for_backup_name(self):
+        # Wait for the published name, not an in-progress temporary copy.
+        self.wait_for(lambda: any(p.name.startswith("[") for p in self.log.parent.iterdir()))
+
     @contextmanager
-    def limit_log_growth(self):
+    def limit_log_growth(self, extra=0):
         import resource
         # Change only this live daemon's soft limit. The clients and Vim
         # can still save, and no filesystem needs to run out of space.
         limits = resource.prlimit(self.daemon, resource.RLIMIT_FSIZE)
-        resource.prlimit(self.daemon, resource.RLIMIT_FSIZE, (self.log.stat().st_size, limits[1]))
+        resource.prlimit(self.daemon, resource.RLIMIT_FSIZE, (self.log.stat().st_size + extra, limits[1]))
         try:
             yield
         finally:
@@ -621,11 +625,12 @@ class OriginalContractTests(unittest.TestCase):
         self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
         self.assertEqual(self.target.read_text(), contents)
         self.assertFalse(list(self.root.glob("temp??????")))
-        self.wait_for(lambda: len(list(self.log.parent.iterdir())) > 1)
+        # A previous backup can already have the same timestamp.
+        self.wait_for(lambda: any(p.name.startswith("[") and p.read_bytes() == self.log.read_bytes()
+                                  for p in self.log.parent.iterdir()))
         backups = [p for p in self.log.parent.iterdir() if p != self.log]
         self.assertEqual(len(backups), 1)
         self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")
-        self.wait_for(lambda: backups[0].read_bytes() == self.log.read_bytes())
 
     def test_log_limit_on_request_recovers_before_completion(self):
         self.start_server("-l", "-t", "-id", "-p", "logs")
@@ -637,8 +642,8 @@ class OriginalContractTests(unittest.TestCase):
         self.check_recovered_backup(client, "edited", "original\nedited\n")
         self.assertNotIn("Requested Process ID", self.log.read_text())
 
-    def queued_log_clients(self):
-        self.start_server("-l", "-t", "-p", "logs")
+    def queued_log_clients(self, executable=SERVER):
+        self.start_server("-l", "-t", "-p", "logs", executable=executable)
         first = self.spawn_client("first", True, "-t", "-s", "-d")
         self.wait_for(lambda: self.started("first"))
         second = self.spawn_client("second", True)
@@ -681,6 +686,125 @@ class OriginalContractTests(unittest.TestCase):
         self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                         records.index(f"Finished Process ID : {second.pid}\n"))
 
+    def log_test_daemon(self, *, baseline, limit_copy=False):
+        build = self.root / "log-test"
+        build.mkdir()
+        if baseline:
+            revision = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
+            code = subprocess.check_output(["git", "show", revision + ":ssu_ofm.c"],
+                                           cwd=ROOT, timeout=10)
+        else:
+            code = (ROOT / "ssu_ofm.c").read_bytes()
+        source = build / "daemon.c"
+        source.write_bytes(code)
+        if limit_copy:
+            # Freeze the backup name. Limit only the real cp child and keep a
+            # second name for its output so we can prove it wrote exactly 13 bytes.
+            source = build / "limited.c"
+            source.write_text(r'''
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+static int copy_log_test(const char *program, const char *name,
+                         const char *source, const char *destination)
+{
+    if (access("limit-copy", F_OK) == 0) {
+        struct rlimit limit = {13, 13};
+        if (linkat(AT_FDCWD, destination, AT_FDCWD, "partial-copy", AT_SYMLINK_FOLLOW) < 0 ||
+            setrlimit(RLIMIT_FSIZE, &limit) < 0)
+            _exit(125);
+        return execl(program, name, "--reflink=never", source, destination, (char *)NULL);
+    }
+    return execl(program, name, source, destination, (char *)NULL);
+}
+#define time(arg) ((time_t)946684800)
+#define execl(path, name, src, dst, end) copy_log_test(path, name, src, dst)
+#include "daemon.c"
+''')
+        executable = build / "ssu_ofm"
+        command = [os.environ.get("TEST_CC", "gcc"), "-std=c11", "-Wall", "-Wextra",
+                   "-Wpedantic", "-Werror", "-O1", "-g"]
+        if os.environ.get("TEST_SANITIZE") == "true":
+            command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                        "-fno-pie", "-no-pie"]
+        subprocess.run([*command, str(source), "-o", str(executable)], check=True, timeout=20)
+        return str(executable)
+
+    def test_partial_request_keeps_next_record_separate(self):
+        self.start_server("-l", "-id", "-p", "logs")
+        before = self.log.read_bytes()
+        with self.limit_log_growth(extra=9):
+            client = self.spawn_client("edited", True)
+            self.wait_for_edit_after_log_error("edited")
+            self.assertEqual(self.log.read_bytes(), before + b"Requested")
+        self.check_recovered_backup(client, "edited", "original\nedited\n")
+        self.assertEqual(self.log.read_bytes(), before + b"Requested\n" +
+                         f"Finished Process ID : {client.pid}\n".encode())
+
+    def check_partial_completion(self, *, baseline):
+        server = self.log_test_daemon(baseline=True) if baseline else SERVER
+        first, second = self.queued_log_clients(server)
+        before = self.log.read_bytes()
+        with self.limit_log_growth(extra=31):
+            self.release("first")
+            self.assertIn("1a2\n> first\n", self.finish(first))
+            self.wait_for_edit_after_log_error("second")
+            partial = self.log.read_bytes()
+            self.assertEqual(partial[:len(before)], before)
+            self.assertRegex(partial[len(before):], rb"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] Finished $")
+            self.assertEqual(list(self.log.parent.iterdir()), [self.log])
+        self.check_recovered_backup(second, "second", "original\nfirst\nsecond\n")
+        records = self.log.read_bytes()
+        self.assertTrue(records.startswith(partial))
+        # The pinned pre-fix daemon joined the next timestamp to the fragment.
+        separator = b"" if baseline else b"\n"
+        self.assertRegex(records[len(partial):], b"^" + separator +
+                         rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] Finished Process ID : " +
+                         str(second.pid).encode() + b"\n\\Z")
+
+    def test_pre24_partial_completion_joins_records(self):
+        self.check_partial_completion(baseline=True)
+
+    def test_partial_completion_keeps_next_record_separate(self):
+        self.check_partial_completion(baseline=False)
+
+    def check_interrupted_copy(self, *, baseline, existing):
+        server = self.log_test_daemon(baseline=baseline, limit_copy=True)
+        first, second = self.queued_log_clients(server)
+        backup = self.log.parent / "[2000-01-01 00:00:00]"
+        before = self.log.read_bytes()
+        if existing:
+            backup.write_bytes(before)
+            backup.chmod(0o640)
+        marker = self.root / "limit-copy"
+        marker.touch()
+        self.release("first")
+        self.assertIn("1a2\n> first\n", self.finish(first))
+        self.wait_for_edit_after_log_error("second")
+        self.assertEqual((self.root / "partial-copy").read_bytes(), before[:13])
+        self.assertEqual(self.target.read_text(), "original\nfirst\n")
+        self.assertIn(f"Finished Process ID : {first.pid}\n", self.log.read_text())
+        if existing:
+            self.assertEqual(backup.read_bytes(), before[:13] if baseline else before)
+        expected = {self.log, backup} if existing else {self.log}
+        self.assertEqual(set(self.log.parent.iterdir()), expected)
+        marker.unlink()
+        self.check_recovered_backup(second, "second", "original\nfirst\nsecond\n")
+        self.assertEqual(set(self.log.parent.iterdir()), {self.log, backup})
+        mode = 0o640 if existing else stat.S_IMODE(self.log.stat().st_mode)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), mode)
+
+    def test_pre24_interrupted_copy_truncates_existing_backup(self):
+        self.check_interrupted_copy(baseline=True, existing=True)
+
+    def test_interrupted_copy_preserves_existing_backup(self):
+        self.check_interrupted_copy(baseline=False, existing=True)
+
+    def test_interrupted_copy_leaves_no_new_backup(self):
+        self.check_interrupted_copy(baseline=False, existing=False)
+
     def test_backup_in_longest_accepted_log_directory(self):
         # 497 directory bytes + './' + '/ssu_log.txt' + NUL fill 512 bytes.
         # The timestamp basename is ten bytes longer than 'ssu_log.txt'.
@@ -691,7 +815,7 @@ class OriginalContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.target.read_text(), "original\nedited\n")
         self.wait_for(lambda: "Finished Process ID" in self.log.read_text())
-        self.wait_for(lambda: len(list(self.log.parent.iterdir())) > 1)
+        self.wait_for_backup_name()
         backups = [path for path in self.log.parent.iterdir() if path.name != "ssu_log.txt"]
         self.assertEqual(len(backups), 1)
         self.assertRegex(backups[0].name, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]$")

@@ -160,12 +160,32 @@ static void next_owner(void)
     }
 }
 
+static int check_log_tail;
+
+static void begin_log_record(void)
+{
+    /* Preserve bytes already appended on a short write, but keep the next
+     * record on its own line. Never truncate an externally writable log. */
+    if (check_log_tail) {
+        struct stat info;
+        char last;
+        if (fstat(STDOUT_FILENO, &info) == 0 && S_ISREG(info.st_mode) &&
+            info.st_size > 0 && pread(STDOUT_FILENO, &last, 1, info.st_size - 1) == 1 &&
+            last != '\n')
+            putchar('\n');
+        check_log_tail = 0;
+    }
+    if (bitset & BIT_t)
+        timestamp();
+}
+
 static int flush_log(void)
 {
     /* Line-buffered writes can fail before fflush. Don't let the error
      * indicator from one record suppress later successful backups. */
     if (fflush(stdout) == 0 && !ferror(stdout))
         return 0;
+    check_log_tail = 1;
     clearerr(stdout);
     return -1;
 }
@@ -189,19 +209,54 @@ static void copy_log(void)
                          value.tm_mday, value.tm_hour, value.tm_min, value.tm_sec);
     if (count < 0 || (size_t)count >= sizeof(newLog))
         return;
+
+    /* A failed cp must not truncate an earlier backup from the same second. */
+    struct stat info;
+    if (lstat(newLog, &info) == 0) {
+        if (!S_ISREG(info.st_mode) || faccessat(AT_FDCWD, newLog, W_OK, AT_EACCESS) < 0)
+            return;
+    } else if (errno != ENOENT || fstat(STDOUT_FILENO, &info) < 0) {
+        return;
+    }
+    char temporary[sizeof(newLog)];
+    count = snprintf(temporary, sizeof(temporary), "./%s/.ssu_log.XXXXXX",
+                     (bitset & BIT_p) ? directory : ".");
+    if (count < 0 || (size_t)count >= sizeof(temporary))
+        return;
+    int fd = mkstemp(temporary);
+    if (fd < 0)
+        return;
     pid_t child = fork();
     if (child == 0) {
-        execl("/bin/cp", "cp", logPath, newLog, (char *)NULL);
+        /* Copy to the file we opened, even if its name is replaced. */
+        if (dup2(fd, STDOUT_FILENO) < 0)
+            _exit(127);
+        close(fd);
+        execl("/bin/cp", "cp", logPath, "/proc/self/fd/1", (char *)NULL);
         _exit(127);
     }
-    if (child > 0)
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    int status;
+    pid_t waited = -1;
+    if (child > 0) {
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    struct stat opened, named;
+    if (fstat(fd, &opened) < 0 || lstat(temporary, &named) < 0 ||
+        opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+        close(fd);
+        return;
+    }
+    int copied = waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                 fchmod(fd, info.st_mode & 0777) == 0;
+    if (close(fd) < 0 || !copied || rename(temporary, newLog) < 0)
+        unlink(temporary);
 }
 
 static void completed(pid_t pid)
 {
-    if (bitset & BIT_t)
-        timestamp();
+    begin_log_record();
     printf("Finished Process ID : %d\n", pid);
     if (flush_log() == 0 && (bitset & BIT_l))
         copy_log();
@@ -307,11 +362,10 @@ static void serve(const sigset_t *signals)
                     if (strcmp(buffer, filename) != 0) {
                         kill(pending.si_pid, SIGUSR2);
                     } else {
-                        if (bitset & BIT_t)
-                            timestamp();
+                        begin_log_record();
                         printf("Requested Process ID : %d, Requested Filename : %s\n",
                                pending.si_pid, buffer);
-                        if (bitset & BIT_id) {
+                        if ((bitset & BIT_id) && !ferror(stdout)) {
                             struct passwd *data = getpwuid(pending.si_uid);
                             if (data != NULL)
                                 printf("User : %s, UID : %d, GID : %d\n", data->pw_name,
