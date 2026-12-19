@@ -37,6 +37,8 @@ printf 'hello\n' > sample.txt
 
 데몬은 기존 로그에 시작 기록을 덧붙입니다. 재시작하면 첫 기록에는 이전 PID가 남으므로 **가장 최근의 초기화 기록**을 확인하세요. `-p DIR`로 시작했다면 아래 로그 경로를 `./DIR/ssu_log.txt`로 바꿉니다.
 
+이전 기록이 줄바꿈 없이 끊겼다면 재시작할 때 기존 내용을 보존하고 새 줄에 초기화 기록을 씁니다. 이미 줄바꿈으로 끝난 로그에는 빈 줄을 추가하지 않습니다. [재시작 검사](docs/TESTING.md#미완성-로그로-재시작한-뒤-pid-확인)에서 아래 조회 결과를 실제 데몬 PID와 대조합니다.
+
 ```sh
 grep -E '^(\[[0-9: -]+\] )?<<Daemon Process Initialized with pid : [1-9][0-9]*>>$' ./ssu_log.txt | tail -n 1
 ps -C ssu_ofm -o pid,stat,args

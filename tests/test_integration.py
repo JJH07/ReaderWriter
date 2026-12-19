@@ -18,6 +18,7 @@ PRE24 = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
 PRE28 = "7c5088d447fea22d11cab8513abdc979f3eeb812"
 PRE29 = "b74033d455ea3dbc047ecb512863486b14834242"
 PRE30 = "1ee6b638550ced0741c163b72a9899c246f00a52"
+PRE31 = "109f938da7411860c96ebe64ec9f4613e74106ef"
 DAEMON_START = re.compile(
     r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
     r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
@@ -304,16 +305,34 @@ class OriginalContractTests(unittest.TestCase):
         self.assertIn("Initialized with Default Value : 16\n", self.log.read_text())
         self.assertFalse(list((self.root / "tmp").glob("*.sock*")))
 
-    def test_restart_uses_pid_from_new_log_entries(self):
-        self.start_server("-p", "logs")
+    def assert_restart_log(self, previous, first, *, timed, baseline=False):
+        records = self.log.read_bytes()
+        self.assertEqual(records[:len(previous)], previous)
+        separator = b"" if baseline or previous.endswith(b"\n") else b"\n"
+        stamp = rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] " if timed else b""
+        header = f"<<Daemon Process Initialized with pid : {self.daemon}>>\n".encode()
+        self.assertRegex(records[len(previous):], b"^" + separator + stamp + header +
+                         rb"Initialized with Default Value : 16\n\Z")
+        # Apply the README's grep expression to the entire file, not just the
+        # suffix read by start_server. Never use this result to signal a PID.
+        pattern = r"^(\[[0-9: -]+\] )?<<Daemon Process Initialized with pid : [1-9][0-9]*>>$"
+        rows = subprocess.check_output(["grep", "-E", pattern, str(self.log)], timeout=5)
+        expected = first if baseline else self.daemon
+        self.assertEqual(latest_daemon_pid(rows.splitlines()[-1].decode()), expected)
+        self.assertEqual(latest_daemon_pid(records.decode()), expected)
+
+    def check_clean_restart(self, *, timed):
+        path = ("-p", "logs") if timed else ()
+        self.start_server(*path)
         first = self.daemon
-        previous = self.log.read_text()
+        previous = self.log.read_bytes()
         os.kill(first, signal.SIGTERM)
         self.wait_for(lambda: not self.process_alive(first))
         self.daemon = None
 
         try:
-            self.start_server("-p", "logs", "-t")
+            options = (*path, "-t") if timed else path
+            self.start_server(*options)
             selected = self.daemon
         finally:
             # Even if the helper selects the old PID, clean up the live daemon.
@@ -321,16 +340,66 @@ class OriginalContractTests(unittest.TestCase):
         self.assertIsNotNone(self.daemon)
         self.assertNotEqual(self.daemon, first)
         self.assertEqual(selected, self.daemon, "Selected a stale daemon PID after restart")
-        records = self.log.read_text()
-        self.assertTrue(records.startswith(previous))
-        self.assertIn(f"<<Daemon Process Initialized with pid : {self.daemon}>>\n",
-                      records[len(previous):])
+        self.assert_restart_log(previous, first, timed=timed)
         client = self.spawn_client("restarted")
         self.finish(client)
         self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in self.log.read_text())
-        self.assertIn(f"Requested Process ID : {client.pid}, Requested Filename : sample.txt\n",
-                      self.log.read_text()[len(previous):])
+        self.assertIn(f"Requested Process ID : {client.pid}, Requested Filename : sample.txt\n".encode(),
+                      self.log.read_bytes()[len(previous):])
         self.assertEqual(self.target.read_text(), "original\nrestarted\n")
+
+    def test_restart_uses_pid_from_new_log_entries(self):
+        self.check_clean_restart(timed=True)
+
+    def test_restart_clean_log_without_time(self):
+        self.check_clean_restart(timed=False)
+
+    def check_restart_after_partial_log(self, *, timed, baseline=False):
+        server = self.log_test_daemon(revision=PRE31) if baseline else SERVER
+        path = ("-p", "logs") if timed else ()
+        with self.reap_server():
+            self.start_server(*path, executable=server)
+            first = self.daemon
+            client = self.spawn_client("before", True)
+            self.wait_for(lambda: self.started("before"))
+            before = self.log.read_bytes()
+            self.assertIn(f"Requested Process ID : {client.pid},".encode(), before)
+            # Stop after an actual short write, before the running daemon
+            # has a chance to repair the boundary on its next request.
+            with self.limit_log_growth(extra=9):
+                self.release("before")
+                self.finish(client)
+                self.wait_for(lambda: self.log.stat().st_size > len(before))
+                previous = self.log.read_bytes()
+                self.assertEqual(previous, before + b"Finished ")
+
+        try:
+            options = (*path, "-t") if timed else path
+            self.start_server(*options, executable=server)
+            selected = self.daemon
+        finally:
+            self.daemon = self.find_test_daemon(executable=server)
+        self.assertIsNotNone(self.daemon)
+        self.assertNotEqual(first, self.daemon)
+        self.assertEqual(selected, self.daemon)
+        self.assert_restart_log(previous, first, timed=timed, baseline=baseline)
+        after = self.spawn_client("after")
+        self.finish(after)
+        self.wait_for(lambda: f"Finished Process ID : {after.pid}\n" in self.log.read_text())
+        self.assertEqual(self.target.read_bytes(), b"original\nbefore\nafter\n")
+        self.assertIn(f"Requested Process ID : {after.pid},".encode(), self.log.read_bytes()[len(previous):])
+
+    def test_pre31_restart_partial_log_selects_stale_pid(self):
+        self.check_restart_after_partial_log(timed=False, baseline=True)
+
+    def test_pre31_restart_partial_log_selects_stale_pid_with_time(self):
+        self.check_restart_after_partial_log(timed=True, baseline=True)
+
+    def test_restart_partial_log_selects_live_pid(self):
+        self.check_restart_after_partial_log(timed=False)
+
+    def test_restart_partial_log_selects_live_pid_with_time(self):
+        self.check_restart_after_partial_log(timed=True)
 
     def test_duplicate_daemon_does_not_disrupt_active_and_queued_edits(self):
         self.start_server()

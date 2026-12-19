@@ -175,7 +175,8 @@ static void next_owner(void)
     }
 }
 
-static int check_log_tail;
+/* The previous daemon may have stopped partway through its last record. */
+static int check_log_tail = 1;
 
 static void begin_log_record(void)
 {
@@ -513,8 +514,7 @@ static int ssu_daemon_init(void)
     clearerr(stdout);
     if (setup_fifo() < 0)
         _exit(1);
-    if (bitset & BIT_t)
-        timestamp();
+    begin_log_record();
     printf("<<Daemon Process Initialized with pid : %d>>\n", getpid());
     printf("Initialized with Default Value : %d\n", queuesize);
     if (flush_log() < 0)
