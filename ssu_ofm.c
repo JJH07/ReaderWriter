@@ -205,8 +205,21 @@ static int flush_log(void)
     return -1;
 }
 
+static int log_path_matches(const struct stat *log)
+{
+    struct stat named;
+    return stat(logPath, &named) == 0 &&
+           log->st_dev == named.st_dev && log->st_ino == named.st_ino;
+}
+
 static void copy_log(void)
 {
+    /* Keep writing the original log, but skip backups while its path is
+     * missing or refers to another file. Never open a replacement FIFO. */
+    struct stat log;
+    if (fstat(STDOUT_FILENO, &log) < 0 || !S_ISREG(log.st_mode) || !log_path_matches(&log))
+        return;
+
     /* Keep room for the longer backup basename for every accepted logPath. */
     char newLog[sizeof(logPath) + sizeof("[0000-00-00 00:00:00]") - sizeof("ssu_log.txt")];
     struct tm value;
@@ -230,7 +243,9 @@ static void copy_log(void)
     if (lstat(newLog, &info) == 0) {
         if (!S_ISREG(info.st_mode) || faccessat(AT_FDCWD, newLog, W_OK, AT_EACCESS) < 0)
             return;
-    } else if (errno != ENOENT || fstat(STDOUT_FILENO, &info) < 0) {
+    } else if (errno == ENOENT) {
+        info = log;
+    } else {
         return;
     }
     char temporary[sizeof(newLog)];
@@ -243,11 +258,12 @@ static void copy_log(void)
         return;
     pid_t child = fork();
     if (child == 0) {
-        /* Copy to the file we opened, even if its name is replaced. */
-        if (dup2(fd, STDOUT_FILENO) < 0)
+        /* Pin both operands in the child. cp reopens the log at offset zero
+         * through /proc, even if the public path changes after stat. */
+        if (dup2(STDOUT_FILENO, STDIN_FILENO) < 0 || dup2(fd, STDOUT_FILENO) < 0)
             _exit(127);
         close(fd);
-        execl("/bin/cp", "cp", logPath, "/proc/self/fd/1", (char *)NULL);
+        execl("/bin/cp", "cp", "/proc/self/fd/0", "/proc/self/fd/1", (char *)NULL);
         _exit(127);
     }
     int status;
@@ -265,7 +281,7 @@ static void copy_log(void)
     }
     int copied = waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
                  fchmod(fd, info.st_mode & 0777) == 0;
-    if (close(fd) < 0 || !copied || rename(temporary, newLog) < 0)
+    if (close(fd) < 0 || !copied || !log_path_matches(&log) || rename(temporary, newLog) < 0)
         unlink(temporary);
 }
 

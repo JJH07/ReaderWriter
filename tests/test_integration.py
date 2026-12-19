@@ -17,6 +17,7 @@ CLIENT = str(ROOT / "ssu_vim")
 PRE24 = "b1c9bca0fcce985092f77f7ba38db917771bedb8"
 PRE28 = "7c5088d447fea22d11cab8513abdc979f3eeb812"
 PRE29 = "b74033d455ea3dbc047ecb512863486b14834242"
+PRE30 = "1ee6b638550ced0741c163b72a9899c246f00a52"
 DAEMON_START = re.compile(
     r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
     r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
@@ -690,7 +691,7 @@ class OriginalContractTests(unittest.TestCase):
 
     def test_backup_path_failure_releases_queued_editor(self):
         first, second = self.queued_log_clients()
-        # The open log remains writable, but /bin/cp cannot resolve its path.
+        # The open log remains writable, but the configured directory is gone.
         directory = self.log.parent
         moved = directory.rename(self.root / "moved")
         try:
@@ -709,7 +710,7 @@ class OriginalContractTests(unittest.TestCase):
         self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                         records.index(f"Finished Process ID : {second.pid}\n"))
 
-    def log_test_daemon(self, *, revision=None, limit_copy=False):
+    def log_test_daemon(self, *, revision=None, control_copy=False):
         build = self.root / "log-test"
         build.mkdir()
         if revision is not None:
@@ -719,19 +720,26 @@ class OriginalContractTests(unittest.TestCase):
             code = (ROOT / "ssu_ofm.c").read_bytes()
         source = build / "daemon.c"
         source.write_bytes(code)
-        if limit_copy:
-            # Freeze the backup name. Limit only the real cp child and keep a
-            # second name for its output so we can prove it wrote exactly 13 bytes.
-            source = build / "limited.c"
+        if control_copy:
+            # Freeze the backup name and control only the real cp child.
+            # A second name lets us inspect its output even after cleanup.
+            source = build / "controlled.c"
             source.write_text(r'''
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 static int copy_log_test(const char *program, const char *name,
                          const char *source, const char *destination)
 {
+    if (access("swap-source", F_OK) == 0) {
+        if (rename("logs/ssu_log.txt", "active-log") < 0 ||
+            rename("swap-source", "logs/ssu_log.txt") < 0 ||
+            linkat(AT_FDCWD, destination, AT_FDCWD, "observed-copy", AT_SYMLINK_FOLLOW) < 0)
+            _exit(125);
+    }
     if (access("limit-copy", F_OK) == 0) {
         struct rlimit limit = {13, 13};
         if (linkat(AT_FDCWD, destination, AT_FDCWD, "partial-copy", AT_SYMLINK_FOLLOW) < 0 ||
@@ -826,7 +834,7 @@ static int copy_log_test(const char *program, const char *name,
         self.check_partial_completion(baseline=False)
 
     def check_interrupted_copy(self, *, baseline, existing, ignore_sigchld=False):
-        server = self.log_test_daemon(revision=PRE24 if baseline else None, limit_copy=True)
+        server = self.log_test_daemon(revision=PRE24 if baseline else None, control_copy=True)
         first, second = self.queued_log_clients(server, ignore_sigchld=ignore_sigchld)
         backup = self.log.parent / "[2000-01-01 00:00:00]"
         before = self.log.read_bytes()
@@ -862,6 +870,138 @@ static int copy_log_test(const char *program, const char *name,
 
     def test_interrupted_copy_leaves_no_new_backup(self):
         self.check_interrupted_copy(baseline=False, existing=False)
+
+    def feed_pre30_fifo(self, data):
+        import errno
+
+        # Opening a nonblocking writer succeeds only when a reader is present.
+        # Supply a finite input so the old cp and queued editor can both finish.
+        def feed():
+            try:
+                writer = os.open(self.log, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as error:
+                if error.errno == errno.ENXIO:
+                    return False
+                raise
+            try:
+                self.assertFalse(self.started("second"))
+                self.assertEqual(os.write(writer, data), len(data))
+            finally:
+                os.close(writer)
+            return True
+
+        self.wait_for(feed)
+
+    def check_replaced_log(self, kind, *, baseline=False):
+        server = self.log_test_daemon(revision=PRE30 if baseline else None, control_copy=True)
+        first, second = self.queued_log_clients(server)
+        backup = self.log.parent / "[2000-01-01 00:00:00]"
+        before = self.log.read_bytes()
+        backup.write_bytes(before)
+        backup.chmod(0o640)
+        saved_backup = backup.stat()
+        active = self.root / "active-log"
+        unrelated = self.root / "unrelated"
+        data = b"unrelated input\n"
+        unrelated.write_bytes(data)
+        if kind == "late":
+            # Replace the source after the daemon's initial check, just before exec.
+            unrelated.rename(self.root / "swap-source")
+        else:
+            self.log.rename(active)
+            if kind == "file":
+                unrelated.rename(self.log)
+            elif kind == "link":
+                self.log.symlink_to(unrelated)
+            elif kind == "fifo":
+                os.mkfifo(self.log)
+            else:
+                self.assertEqual(kind, "missing")
+        entry = self.log.lstat() if kind not in ("missing", "late") else None
+
+        self.release("first")
+        # The usual timeout diagnostic reads self.log, which may be a FIFO.
+        stdout, stderr = first.communicate(timeout=12)
+        self.assertEqual(first.returncode, 0, stdout + stderr)
+        self.assertIn("1a2\n> first\n", stdout)
+        if baseline and kind == "fifo":
+            self.feed_pre30_fifo(data)
+        self.wait_for_edit_after_log_error("second")
+        self.assertEqual(self.target.read_text(), "original\nfirst\n")
+        self.assertIn(f"Finished Process ID : {first.pid}\n", active.read_text())
+        self.assertNotIn(data, active.read_bytes())
+        if baseline:
+            self.assertEqual(backup.read_bytes(), data)
+        else:
+            self.assertTrue(os.path.samestat(saved_backup, backup.stat()))
+            self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o640)
+        if kind == "late":
+            self.assertEqual((self.root / "observed-copy").read_bytes(), active.read_bytes())
+        if entry is not None:
+            self.assertTrue(os.path.samestat(entry, self.log.lstat()))
+        if kind == "fifo":
+            self.assertTrue(self.log.is_fifo())
+        elif kind == "missing":
+            self.assertFalse(os.path.lexists(self.log))
+        else:
+            self.assertEqual(self.log.read_bytes(), data)
+            if kind == "link":
+                self.assertEqual(self.log.readlink(), unrelated)
+        if kind != "missing":
+            self.log.unlink()
+        self.assertEqual(list(self.log.parent.iterdir()), [backup])
+
+        active.rename(self.log)
+        self.check_recovered_backup(second, "second", "original\nfirst\nsecond\n")
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o640)
+        records = backup.read_text()
+        self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
+                        records.index(f"Finished Process ID : {second.pid}\n"))
+
+    def test_pre30_backup_reads_replacement_file(self):
+        self.check_replaced_log("file", baseline=True)
+
+    def test_pre30_backup_reads_replacement_fifo(self):
+        self.check_replaced_log("fifo", baseline=True)
+
+    def test_backup_skips_replaced_log_file(self):
+        self.check_replaced_log("file")
+
+    def test_backup_skips_replaced_log_link(self):
+        self.check_replaced_log("link")
+
+    def test_backup_skips_replaced_log_fifo(self):
+        self.check_replaced_log("fifo")
+
+    def test_backup_skips_missing_log_file(self):
+        self.check_replaced_log("missing")
+
+    def test_backup_uses_open_log_after_path_check(self):
+        self.check_replaced_log("late")
+
+    def test_backup_default_log_path_tracks_file_identity(self):
+        self.start_server("-l")
+        (self.root / "other").write_text("keep\n")
+        active = self.log.rename(self.root / "active-log")
+        self.log.write_bytes(b"unrelated\n")
+        first = self.spawn_client("first")
+        self.finish(first)
+        self.wait_for(lambda: f"Finished Process ID : {first.pid}\n" in active.read_text())
+        self.reject_resource_probe()
+        self.assertFalse(any(p.name.startswith(("[", ".ssu_log.")) for p in self.root.iterdir()))
+        self.assertEqual(self.log.read_bytes(), b"unrelated\n")
+
+        # Another name for the same inode must still be accepted.
+        self.log.unlink()
+        os.link(active, self.log)
+        second = self.spawn_client("second")
+        self.finish(second)
+        self.wait_for_backup_name()
+        backup, = (p for p in self.root.iterdir() if p.name.startswith("["))
+        self.assertEqual(backup.read_bytes(), active.read_bytes())
+        self.assertIn(f"Finished Process ID : {second.pid}\n", backup.read_text())
+        self.assertEqual(self.target.read_text(), "original\nfirst\nsecond\n")
 
     def test_backup_in_longest_accepted_log_directory(self):
         # 497 directory bytes + './' + '/ssu_log.txt' + NUL fill 512 bytes.
