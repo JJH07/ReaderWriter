@@ -1404,6 +1404,73 @@ static int copy_log_test(const char *program, const char *name,
         self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                         records.index(f"Finished Process ID : {second.pid}\n"))
 
+    def test_snapshot_after_killing_wrapper(self):
+        self.check_snapshot_after_kill("wrapper")
+
+    def test_snapshot_after_killing_editor(self):
+        self.check_snapshot_after_kill("editor")
+
+    def test_snapshot_after_killing_edit_group(self):
+        self.check_snapshot_after_kill("group")
+
+    def check_snapshot_after_kill(self, victim):
+        # A matching name alone is never proof that we own an entry.
+        unrelated = self.root / "tempABC123"
+        unrelated.write_bytes(b"user file\n")
+        original = unrelated.lstat()
+        self.start_server()
+        first = self.spawn_client("first", True)
+        self.wait_for(lambda: self.started("first"))
+        editor = int((self.root / "started-first").read_text())
+        self.assertEqual(os.getpgid(editor), first.pid)
+        snapshot, = set(self.root.glob("temp??????")) - {unrelated}
+        identity = snapshot.lstat()
+        self.assertTrue(stat.S_ISREG(identity.st_mode))
+        self.assertEqual(snapshot.read_bytes(), b"original\n")
+        second = self.spawn_client("second", True)
+        self.wait_for(lambda: f"Requested Process ID : {second.pid}," in self.log.read_text())
+        self.assertFalse(self.started("second"))
+
+        if victim == "editor":
+            os.kill(editor, signal.SIGKILL)
+        elif victim == "group":
+            # spawn_client starts a separate session for each request.
+            os.killpg(first.pid, signal.SIGKILL)
+        else:
+            first.kill()
+            first.wait(timeout=3)
+            self.assertTrue(self.process_alive(editor))
+            self.release("first")
+        first.communicate(timeout=8)
+        self.assertEqual(first.returncode, 1 if victim == "editor" else -signal.SIGKILL)
+        self.wait_for(lambda: not self.process_alive(editor))
+        self.wait_for(lambda: self.started("second"))
+        saved = b"original\nfirst\n" if victim == "wrapper" else b"original\n"
+        self.assertEqual(self.target.read_bytes(), saved)
+
+        # Observe leftovers without requiring a killed wrapper to leave one.
+        remaining = {unrelated}
+        if os.path.lexists(snapshot):
+            self.assertNotEqual(victim, "editor")
+            remaining.add(snapshot)
+        successor, = set(self.root.glob("temp??????")) - remaining
+        self.assertEqual(successor.read_bytes(), saved)
+        self.release("second")
+        self.finish(second)
+        self.wait_for(lambda: f"Finished Process ID : {second.pid}\n" in self.log.read_text())
+        self.assertEqual(self.target.read_bytes(), saved + b"second\n")
+        self.assertEqual(set(self.root.glob("temp??????")), remaining)
+        self.assertFalse(list(self.root.glob(".ssu-vim-*")))
+        self.assertTrue(os.path.samestat(original, unrelated.lstat()))
+        self.assertEqual(unrelated.read_bytes(), b"user file\n")
+        if snapshot in remaining:
+            entry = snapshot.lstat()
+            self.assertTrue(os.path.samestat(identity, entry))
+            self.assertEqual(entry.st_mode & 0o077, 0)
+            self.assertEqual(snapshot.read_bytes(), b"original\n")
+        print(f"Snapshot check: killed={victim} remaining={int(snapshot in remaining)}",
+              flush=True)
+
     def test_failed_editor_releases_next_request_without_success_report(self):
         self.start_server()
         for index, failure in enumerate(("exit", "signal")):
