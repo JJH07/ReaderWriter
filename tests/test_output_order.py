@@ -628,8 +628,9 @@ class OutputOrderTests(unittest.TestCase):
                         completed = self.log.read_text().count("Finished Process ID")
                         self.target.write_text("original\n")
                         os.utime(self.target, (946684800, 946684800))
-                        output = self.captured(binary, [mode, "-t", "-s", "-d"],
-                                               destination, "yes\n", environment)
+                        with self.request_guard(binary):
+                            output = self.captured(binary, [mode, "-t", "-s", "-d"],
+                                                   destination, "yes\n", environment)
                         self.wait_for(lambda: self.log.read_text().count("Finished Process ID") == completed + 1)
                         self.assertEqual(self.target.read_text(), "original\nedited\n")
                         if binary == integration.CLIENT:
