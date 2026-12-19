@@ -189,14 +189,37 @@ class OriginalContractTests(unittest.TestCase):
         return stdout
 
     def test_only_original_three_files_are_needed_to_build(self):
+        self.check_three_file_build()
+
+    def test_three_file_build_with_selected_compiler(self):
+        self.check_three_file_build(compiler=os.environ.get("TEST_CC", "gcc"),
+                                    sanitize=os.environ.get("TEST_SANITIZE") == "true")
+
+    def check_three_file_build(self, *, compiler=None, sanitize=False):
         build = self.root / "isolated"
         build.mkdir()
         for name in ("ssu_ofm.c", "ssu_vim.c", "Makefile"):
             shutil.copyfile(ROOT / name, build / name)
-        result = subprocess.run(["make"], cwd=build, capture_output=True, text=True, timeout=20)
+        # Keep the default make invocation independent of the CI matrix.
+        command = ["make"]
+        if compiler is not None:
+            command.append(f"CC={compiler}")
+        if sanitize:
+            command += ["CFLAGS=-O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror "
+                        "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie",
+                        "LDFLAGS=-fsanitize=address,undefined -no-pie"]
+        result = subprocess.run(command, cwd=build, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((build / "ssu_ofm").is_file())
-        self.assertTrue((build / "ssu_vim").is_file())
+        commands = [line.split() for line in result.stdout.splitlines()]
+        for target in ("ssu_ofm", "ssu_vim"):
+            self.assertTrue((build / target).is_file())
+            if compiler is not None:
+                # Check what make actually ran for each source, even if CC is ignored.
+                matches = [args for args in commands if f"{target}.c" in args]
+                self.assertEqual(len(matches), 1, result.stdout)
+                self.assertEqual(matches[0][0], compiler, result.stdout)
+                self.assertEqual("-fsanitize=address,undefined" in matches[0], sanitize,
+                                 result.stdout)
         self.assertEqual(sorted(p.name for p in ROOT.glob("*.c")), ["ssu_ofm.c", "ssu_vim.c"])
         self.assertFalse(list(ROOT.glob("*.h")))
 

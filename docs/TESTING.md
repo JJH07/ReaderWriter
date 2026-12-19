@@ -13,7 +13,7 @@ python3 -m unittest discover -s tests -v
 
 ## 확인 범위
 
-- 원래 세 파일만 별도 디렉터리에 복사해 `make` 실행, 추가 C 파일·헤더 없음, 그 실행 파일로 데몬 시작·실제 Vim 저장·완료 로그·`-r` 읽기와 임시 파일 정리 확인
+- [필수 파일 3개 독립 빌드](#필수-파일-3개-독립-빌드)에서 기본 `make`와 CI가 지정한 컴파일러로 각각 빌드하고 실행합니다.
 - 읽기 출력, 시각 표제와 값, 수정 확인 문구, 취소와 입력 종료
 - 실제 Vim 편집, 전후 파일 크기, 원래 일반 diff 출력
 - 변경 없는 경우의 출력, 원래 임시 파일명과 취소 시 사용자 파일 보존
@@ -46,6 +46,23 @@ python3 -m unittest discover -s tests -v
 - 편집 중 같은 디렉터리에서 데몬을 재시작합니다. 이전에 대기하던 요청을 새 데몬이 뜬 뒤 재개하고, 새 요청이 기존 편집 잠금을 기다리는지 Linux `/proc/locks`에서 확인합니다. 이후 저장 순서, 이전 로그 보존, 새 요청·완료 기록과 임시 파일 정리를 검사합니다.
 - 실행 중인 데몬의 파일 크기 한도(`RLIMIT_FSIZE`)를 현재 로그 크기로 낮춰 요청 기록과 완료 기록이 각각 실패하는 상황을 검사합니다. 클라이언트와 실제 Vim의 한도는 바꾸지 않습니다. 데몬 생존, 기존 로그 보존, 편집 순서, 완료 기록 실패 시 백업 생략, 한도 복구 후 기록과 백업의 일치를 확인합니다.
 - `-l -t -p logs`로 시작한 뒤 테스트용 로그 디렉터리 이름을 잠시 바꿉니다. 열린 로그에는 완료 기록이 남지만 `/bin/cp`가 원래 경로를 찾지 못하는 상황에서 다음 편집이 진행되는지 확인합니다. 경로를 복구한 뒤 다음 완료 시점의 백업 이름과 파일 내용을 검사합니다.
+
+### 필수 파일 3개 독립 빌드
+
+두 검사 모두 새 디렉터리에 `ssu_ofm.c`, `ssu_vim.c`, `Makefile`만 복사합니다. 저장소 루트에 다른 C 파일이나 헤더가 생기면 검사에 실패합니다.
+
+- `test_only_original_three_files_are_needed_to_build`는 인자 없이 `make`를 실행해 기본 빌드를 확인합니다.
+- `test_three_file_build_with_selected_compiler`는 `TEST_CC`를 `make`의 `CC` 인자로 전달합니다. `TEST_SANITIZE=true`이면 CI와 같은 ASan/UBSan 컴파일·링크 옵션을 적용합니다. 두 소스 각각에 대해 `make`가 출력한 명령에서 컴파일러와 `-fsanitize=address,undefined` 사용 여부를 대조합니다.
+
+각 검사에서 새로 빌드한 데몬을 시작하고 같은 디렉터리에서 빌드한 클라이언트로 실제 Vim 편집을 수행합니다. 완료 로그의 PID, `-r`의 출력과 종료 코드, 저장한 파일 내용, 임시 파일 정리까지 확인합니다.
+
+Linux에서 저장소 루트를 기준으로 아래 명령을 한 번에 하나씩 실행합니다. 각 명령은 기본 빌드와 지정 빌드를 모두 검사합니다. `TEST_CC`와 `TEST_SANITIZE`는 테스트에서만 읽으며 생략하면 지정 빌드도 일반 GCC를 사용합니다.
+
+```sh
+TEST_CC=gcc TEST_SANITIZE=false python3 -m unittest discover -s tests -k three_file -v
+TEST_CC=clang TEST_SANITIZE=false python3 -m unittest discover -s tests -k three_file -v
+TEST_CC=gcc TEST_SANITIZE=true ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 python3 -m unittest discover -s tests -k three_file -v
+```
 
 ### 클라이언트 출력 옵션 조합
 
