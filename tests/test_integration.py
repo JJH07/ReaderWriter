@@ -19,6 +19,7 @@ PRE28 = "7c5088d447fea22d11cab8513abdc979f3eeb812"
 PRE29 = "b74033d455ea3dbc047ecb512863486b14834242"
 PRE30 = "1ee6b638550ced0741c163b72a9899c246f00a52"
 PRE31 = "109f938da7411860c96ebe64ec9f4613e74106ef"
+PRE35 = "7cf13d0cb1b48ac68852818bba2762f1d616271c"
 DAEMON_START = re.compile(
     r"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )?"
     r"<<Daemon Process Initialized with pid : ([1-9]\d*)>>$", re.MULTILINE)
@@ -532,6 +533,118 @@ class OriginalContractTests(unittest.TestCase):
         self.assertEqual(edited.returncode, 0, edited.stdout + edited.stderr)
         self.assertEqual(self.target.read_text(), "original\nedited\n")
         self.wait_for(lambda: "Finished Process ID" in self.log.read_text())
+
+    def open_log_pipe(self, path):
+        import fcntl
+        os.mkfifo(path)
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        return fd, b"x" * fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+
+    def assert_pipe_record(self, fd, expected):
+        import select
+        self.assertTrue(select.select([fd], [], [], 8)[0], "Missing FIFO log record")
+        self.assertEqual(os.read(fd, 4096), expected.encode())
+
+    def test_pre35_full_log_fifo_blocks_edit_until_drained(self):
+        self.check_full_log_fifo(baseline=True)
+
+    def test_full_log_fifo_allows_edits_and_resumes_logging(self):
+        self.check_full_log_fifo(baseline=False)
+
+    def check_full_log_fifo(self, *, baseline):
+        server = self.log_test_daemon(revision=PRE35) if baseline else SERVER
+        log = self.root / "ssu_log.txt"
+        fd, padding = self.open_log_pipe(log)
+        with self.reap_server():
+            result = subprocess.run([server, "sample.txt"], cwd=self.root, env=self.env,
+                                    capture_output=True, text=True, timeout=8)
+            self.daemon = self.find_test_daemon(executable=server)
+            self.assertIsNotNone(self.daemon)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, "Daemon Process Initialization\n", ""))
+            self.assert_pipe_record(fd, f"<<Daemon Process Initialized with pid : {self.daemon}>>\n"
+                                        "Initialized with Default Value : 16\n")
+            self.assertEqual(os.write(fd, padding), len(padding))
+            with self.assertRaises(BlockingIOError):
+                os.write(fd, b"x")
+
+            # The daemon consumes the request before writing the log and
+            # granting permission. Verify that step before draining the pipe.
+            proc = Path(f"/proc/{self.daemon}")
+
+            def bytes_read():
+                return int(re.search(r"^rchar: (\d+)", (proc / "io").read_text(), re.M).group(1))
+
+            before = bytes_read()
+            first = self.spawn_client("first", True)
+            if baseline:
+                self.wait_for(lambda: bytes_read() >= before + len("sample.txt"))
+                self.wait_for(lambda: (proc / "stat").read_text().rsplit(")", 1)[1].split()[0] == "S")
+                self.assertIsNone(first.poll())
+                self.assertFalse(self.started("first"))
+                print(f"Full log FIFO: capacity={len(padding)} wait={(proc / 'wchan').read_text().strip()}",
+                      flush=True)
+                self.assertEqual(os.read(fd, len(padding)), padding)
+                self.assert_pipe_record(fd, f"Requested Process ID : {first.pid}, "
+                                            "Requested Filename : sample.txt\n")
+            self.wait_for_edit_after_log_error("first")
+            second = self.spawn_client("second", True)
+            if baseline:
+                self.assert_pipe_record(fd, f"Requested Process ID : {second.pid}, "
+                                            "Requested Filename : sample.txt\n")
+            self.release("first")
+            self.finish(first)
+            self.wait_for_edit_after_log_error("second")
+            if baseline:
+                self.assert_pipe_record(fd, f"Finished Process ID : {first.pid}\n")
+            else:
+                # Both requests and the first completion made progress
+                # without a single byte being read from the full log.
+                self.assertEqual(os.read(fd, len(padding)), padding)
+            self.assertEqual(self.target.read_bytes(), b"original\nfirst\n")
+            self.release("second")
+            self.finish(second)
+            self.assert_pipe_record(fd, f"Finished Process ID : {second.pid}\n")
+            self.assertEqual(self.target.read_bytes(), b"original\nfirst\nsecond\n")
+            self.assertTrue(os.path.samestat(os.fstat(fd), log.lstat()))
+            self.assertFalse(list(self.root.glob("temp??????")))
+
+    def test_full_log_fifo_at_startup_preserves_link_and_allows_retry(self):
+        folder = self.root / "logs"
+        folder.mkdir()
+        pipe = folder / "pipe"
+        fd, padding = self.open_log_pipe(pipe)
+        log = folder / "ssu_log.txt"
+        log.symlink_to(pipe.name)
+        link = log.lstat()
+        self.assertEqual(os.write(fd, padding), len(padding))
+        try:
+            result = subprocess.run([SERVER, "sample.txt", "-p", "logs"], cwd=self.root,
+                                    env=self.env, capture_output=True, text=True, timeout=8)
+        finally:
+            self.daemon = self.find_test_daemon()
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "Daemon Process Initialization\n", "ssu_daemon_init failed\n"))
+        self.assertIsNone(self.daemon)
+        self.assertTrue(os.path.samestat(link, log.lstat()))
+        self.assertTrue(os.path.samestat(os.fstat(fd), pipe.lstat()))
+        self.assertEqual(os.read(fd, len(padding)), padding)
+        self.assertEqual(self.target.read_bytes(), b"original\n")
+
+        # A normal file behind the same symlink must still log and back up.
+        pipe.rename(folder / "saved-pipe")
+        pipe.write_bytes(b"existing\n")
+        self.start_server("-p", "logs", "-l")
+        client = self.spawn_client("retry")
+        self.finish(client)
+        self.wait_for(lambda: f"Finished Process ID : {client.pid}\n" in log.read_text())
+        self.wait_for_backup_name()
+        backup, = [p for p in folder.iterdir() if p.name.startswith("[")]
+        self.assertEqual(backup.read_bytes(), pipe.read_bytes())
+        self.assertTrue(pipe.read_bytes().startswith(b"existing\n<<Daemon Process Initialized"))
+        self.assertTrue(os.path.samestat(link, log.lstat()))
+        self.assertEqual(self.target.read_bytes(), b"original\nretry\n")
 
     def test_n_no_artificial_1024_limit(self):
         self.start_server("-n", "1025")

@@ -505,7 +505,17 @@ static int ssu_daemon_init(void)
     if (nullfd > 2)
         close(nullfd);
     int logfd = open(logPath, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0777);
-    if (logfd < 0 || dup2(logfd, STDOUT_FILENO) < 0)
+    struct stat log;
+    if (logfd < 0 || fstat(logfd, &log) < 0)
+        _exit(1);
+    /* A full log pipe must not stall the ready handshake or the edit queue.
+     * Keep normal FIFO output and let flush_log handle a failed write. */
+    if (S_ISFIFO(log.st_mode)) {
+        int flags = fcntl(logfd, F_GETFL);
+        if (flags < 0 || fcntl(logfd, F_SETFL, flags | O_NONBLOCK) < 0)
+            _exit(1);
+    }
+    if (dup2(logfd, STDOUT_FILENO) < 0)
         _exit(1);
     if (logfd != STDOUT_FILENO)
         close(logfd);
