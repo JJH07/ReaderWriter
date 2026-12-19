@@ -326,10 +326,12 @@ static int edit_file(int was_regular)
     if (output < 0)
         return -1;
     snapshot_fd = output;
-    /* A regular file may have been replaced while we waited. Do not block
-     * opening a FIFO or copy a device stream while holding the edit token.
-     * Check the opened file, allowing a different regular file at this path. */
-    int input = open(filename, O_RDONLY | O_CLOEXEC | (was_regular ? O_NONBLOCK : 0));
+    /* Allow another regular file at this path, but do not follow a symlink
+     * substituted while waiting. Keep paths that started as links working. */
+    int flags = O_RDONLY | O_CLOEXEC;
+    if (was_regular)
+        flags |= O_NOFOLLOW | O_NONBLOCK;
+    int input = open(filename, flags);
     struct stat current;
     if (input < 0 || (was_regular &&
                       (fstat(input, &current) < 0 || !S_ISREG(current.st_mode)))) {

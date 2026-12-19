@@ -1629,7 +1629,7 @@ static int copy_log_test(const char *program, const char *name,
                 self.assertLess(records.index(f"Finished Process ID : {first.pid}\n"),
                                 records.index(f"Finished Process ID : {second.pid}\n"))
 
-    def check_unavailable_queued_target(self, mode, *, fifo):
+    def check_unavailable_queued_target(self, mode, *, replacement):
         self.start_server()
         first = self.spawn_client("noop", True)
         self.wait_for(lambda: self.started("noop"))
@@ -1651,15 +1651,23 @@ static int copy_log_test(const char *program, const char *name,
             self.wait_for(lambda: state.read_text().rsplit(")", 1)[1].split()[0] == "T")
             self.assertIsNone(first.poll())
             self.assertIsNone(failed.poll())
-            self.target.unlink()
-            if fifo:
-                os.mkfifo(self.target)
+            if replacement == "symlink":
+                saved = self.root / "before"
+                other = self.root / "other"
+                self.target.rename(saved)
+                other.write_bytes(b"other\n")
+                self.target.symlink_to(other.name)
+                link = self.target.lstat()
+            else:
+                self.target.unlink()
+                if replacement == "fifo":
+                    os.mkfifo(self.target)
             self.release("noop")
             out, err = first.communicate(timeout=8)
-            # The first editor does not save. Its final lstat sees the new
-            # FIFO or reports the missing path, then releases the token.
-            self.assertEqual(first.returncode, 0 if fifo else 1, out + err)
-            if not fifo:
+            # The first editor closes without saving. Its final lstat sees
+            # the replacement or reports a missing path.
+            self.assertEqual(first.returncode, 1 if replacement == "missing" else 0, out + err)
+            if replacement == "missing":
                 self.assertIn("lstat error\n", out)
             try:
                 stdout, stderr = failed.communicate(timeout=6)
@@ -1676,8 +1684,15 @@ static int copy_log_test(const char *program, const char *name,
             self.assertFalse(self.started("unexpected"))
             self.assertFalse(list(self.root.glob("temp??????")))
             self.wait_for(lambda: f"Finished Process ID : {failed.pid}\n" in self.log.read_text())
-            if fifo:
+            if replacement == "fifo":
                 self.assertTrue(self.target.is_fifo())
+                self.target.unlink()
+            elif replacement == "symlink":
+                self.assertEqual(saved.read_bytes(), b"original\n")
+                self.assertTrue(os.path.samestat(link, self.target.lstat()))
+                self.assertEqual(self.target.readlink(), Path(other.name))
+                self.assertEqual(other.read_bytes(), b"other\n")
+                self.assertNotIn("other\n", stdout)
                 self.target.unlink()
             else:
                 self.assertFalse(os.path.lexists(self.target))
@@ -1692,10 +1707,16 @@ static int copy_log_test(const char *program, const char *name,
         self.assertFalse(list(self.root.glob("temp??????")))
 
     def test_queued_target_deleted_releases_successor(self):
-        self.check_unavailable_queued_target("-rw", fifo=False)
+        self.check_unavailable_queued_target("-rw", replacement="missing")
 
     def test_queued_target_replaced_by_fifo_releases_successor(self):
-        self.check_unavailable_queued_target("-w", fifo=True)
+        self.check_unavailable_queued_target("-w", replacement="fifo")
+
+    def test_queued_symlink_releases_successor(self):
+        self.check_unavailable_queued_target("-w", replacement="symlink")
+
+    def test_queued_symlink_after_confirmation_releases_successor(self):
+        self.check_unavailable_queued_target("-rw", replacement="symlink")
 
     def test_snapshot_write_failure_releases_queued_successor(self):
         import resource

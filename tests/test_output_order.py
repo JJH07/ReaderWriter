@@ -19,6 +19,7 @@ ORIGINAL = "a2dbeb73c1d2b5e7a58cf536b27dd4c40497d3e0"
 PRE_CANCEL = "bf45a94670e7f2f8823bd82cf952962e37d0315f"
 PRE_OPTIONS = "f463196e25179f98b9a392a7108f8ceb9586ef9d"
 PRE_QUEUE_SPACE = "329e3fa8ae84546bb402bf0571744cf8422f502d"
+PRE36 = "f0422166b1068b552d112f80ed2cbf722e887b96"
 
 
 class OutputOrderTests(unittest.TestCase):
@@ -789,6 +790,55 @@ class OutputOrderTests(unittest.TestCase):
         _, heading, report = rest.rpartition("##[Modification Time]##\n")
         self.assertTrue(heading, output)
         return prefix, report
+
+    def test_pre36_queued_symlink_redirects_edit(self):
+        previous = self.historical_client(PRE36)
+        self.start_server()
+        other = self.root / "other"
+        saved = self.root / "before"
+
+        def swap_after_admission(pid):
+            self.wait_for(lambda: f"Requested Process ID : {pid}," in self.log.read_text())
+            self.assertIsNone(first.poll())
+            self.assertFalse(self.started(label))
+            self.target.rename(saved)
+            self.target.symlink_to(other.name)
+            self.release("noop")
+
+        for mode in ("-w", "-rw"):
+            with self.subTest(mode=mode):
+                label = "before36" + mode
+                other.write_bytes(b"other\n")
+                (self.root / "started-noop").unlink(missing_ok=True)
+                (self.root / "gate-noop").unlink(missing_ok=True)
+                first = self.spawn_client("noop", True)
+                self.wait_for(lambda: self.started("noop"))
+                self.terminal_output(previous, mode, answer=b"yes\n",
+                                     env=dict(self.env, CASE_LABEL=label),
+                                     on_wait=swap_after_admission)
+                self.finish(first)
+                self.assertTrue(self.started(label))
+                self.assertEqual(self.target.readlink(), Path(other.name))
+                self.assertEqual(other.read_text(), f"other\n{label}\n")
+                self.assertEqual(saved.read_bytes(), b"original\n")
+                saved.replace(self.target)
+
+    def test_existing_symlink_matches_original(self):
+        self.start_server()
+        environment = self.editing_environment()
+        real = self.root / "real"
+        self.target.rename(real)
+        self.target.symlink_to(real.name)
+        link = self.target.lstat()
+        for mode in ("-w", "-rw"):
+            with self.subTest(mode=mode):
+                original = self.queued_report(self.original_client(), mode, "second", environment)
+                current = self.queued_report(integration.CLIENT, mode, "second", environment)
+                self.assertEqual(current, original)
+                # lstat reports the unchanged link even though Vim saved its target.
+                self.assertEqual(current[1], "There was no modification.\n")
+                self.assertTrue(os.path.samestat(link, self.target.lstat()))
+                self.assertEqual(real.read_bytes(), b"original\nfirst\nsecond\n")
 
     def test_queued_replacement_matches_original(self):
         self.start_server()
