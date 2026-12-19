@@ -1,5 +1,5 @@
 """Test the original CLI and FIFO/signals using the actual /usr/bin/vim."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import re
@@ -2094,21 +2094,54 @@ static int scheduled_flock(int fd, int operation)
         self.assertTrue(result.stdout.endswith("Can't Manage File(other) : Incorrect ofm filename\n"),
                         result.stdout)
 
-    def run_resource_edit(self, label, mode, hold):
-        import errno
+    def start_resource_edit(self, stack, label, mode, hold):
         import pty
-        import select
 
         master, slave = pty.openpty()
+        stack.callback(os.close, master)
+        env = dict(self.env, CASE_LABEL=label, CASE_GATE="1" if hold else "0")
         try:
-            env = dict(self.env, CASE_LABEL=label, CASE_GATE="1" if hold else "0")
+            client = subprocess.Popen([CLIENT, "sample.txt", mode], cwd=self.root,
+                                      env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                                      text=True, start_new_session=True)
+            self.clients.append(client)
+        finally:
+            os.close(slave)
+        return client, master
+
+    def finish_resource_edit(self, client, master, label, mode):
+        import errno
+        import select
+
+        output = bytearray()
+        answered = False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
             try:
-                client = subprocess.Popen([CLIENT, "sample.txt", mode], cwd=self.root,
-                                          env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
-                                          text=True, start_new_session=True)
-                self.clients.append(client)
-            finally:
-                os.close(slave)
+                chunk = os.read(master, 8192)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.extend(chunk)
+            if mode == "-rw" and not answered and b"(yes/no) : " in output:
+                os.write(master, b"yes\n")
+                answered = True
+        _, stderr = client.communicate(timeout=3)
+        self.clients.remove(client)
+        self.assertEqual(client.returncode, 0, (label, output, stderr))
+        self.assertEqual(stderr, "")
+        self.assertEqual(answered, mode == "-rw")
+        (self.root / ("started-" + label)).unlink()
+        return str(client.pid)
+
+    def run_resource_edit(self, label, mode, hold):
+        with ExitStack() as stack:
+            client, master = self.start_resource_edit(stack, label, mode, hold)
             if hold:
                 self.wait_for(lambda: self.started(label))
                 # With -n 0 the daemon must open and close its preview pipe
@@ -2116,55 +2149,43 @@ static int scheduled_flock(int fd, int operation)
                 for _ in range(15):
                     self.reject_resource_probe()
                 self.release(label)
-
-            output = bytearray()
-            answered = False
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if not select.select([master], [], [], 0.1)[0]:
-                    continue
-                try:
-                    chunk = os.read(master, 8192)
-                except OSError as error:
-                    if error.errno == errno.EIO:
-                        break
-                    raise
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if mode == "-rw" and not answered and b"(yes/no) : " in output:
-                    os.write(master, b"yes\n")
-                    answered = True
-            _, stderr = client.communicate(timeout=3)
-            self.clients.remove(client)
-            self.assertEqual(client.returncode, 0, (label, output, stderr))
-            self.assertEqual(stderr, "")
-            self.assertEqual(answered, mode == "-rw")
-            (self.root / ("started-" + label)).unlink()
+            pid = self.finish_resource_edit(client, master, label, mode)
             if hold:
                 (self.root / ("gate-" + label)).unlink()
-            return str(client.pid)
-        finally:
-            os.close(master)
+            return pid
 
-    def test_repeated_edits_keep_daemon_resources_bounded(self):
-        started = time.monotonic()
+    def start_resource_server(self, capacity):
         environment = dict(self.env)
-        sanitized = os.environ.get("TEST_SANITIZE") == "true"
-        if sanitized:
+        if os.environ.get("TEST_SANITIZE") == "true":
             # Bound ASan's cache of already freed blocks for this daemon only.
             options = environment.get("ASAN_OPTIONS", "")
             environment["ASAN_OPTIONS"] = (options + ":quarantine_size_mb=1").lstrip(":")
-        self.start_server("-n", "0", "-l", "-t", "-id", "-p", "logs", env=environment)
-        other = self.root / "other"
-        other.write_text("other\n")
-        proc = Path(f"/proc/{self.daemon}")
-        children = proc / "task" / str(self.daemon) / "children"
+        self.start_server("-n", str(capacity), "-l", "-t", "-id", "-p", "logs", env=environment)
+        (self.root / "other").write_text("other\n")
+        self.proc = Path(f"/proc/{self.daemon}")
+        self.original_fds = self.daemon_descriptors()
 
-        def descriptors():
-            return {fd.name: os.readlink(fd) for fd in (proc / "fd").iterdir()}
+    def daemon_descriptors(self):
+        return {fd.name: os.readlink(fd) for fd in (self.proc / "fd").iterdir()}
 
-        original_fds = descriptors()
+    def sample_idle_daemon(self):
+        # A response after the final completion proves cp and waitpid finished.
+        self.reject_resource_probe()
+        self.assertTrue(self.process_alive(self.daemon))
+        children = self.proc / "task" / str(self.daemon) / "children"
+        self.assertEqual(children.read_text().strip(), "")
+        self.assertEqual(self.daemon_descriptors(), self.original_fds)
+        self.assertFalse(list(self.root.glob("temp??????")))
+        self.assertFalse(list(self.root.glob(".ssu-vim-*")))
+        self.assertFalse(list(self.log.parent.glob(".ssu_log.*")))
+        self.assertEqual((self.root / "other").read_text(), "other\n")
+        rollup = (self.proc / "smaps_rollup").read_text()
+        return int(re.search(r"^Rss:\s+(\d+) kB$", rollup, re.M).group(1))
+
+    def test_repeated_edits_keep_daemon_resources_bounded(self):
+        started = time.monotonic()
+        sanitized = os.environ.get("TEST_SANITIZE") == "true"
+        self.start_resource_server(0)
         samples = []
         pids = []
         expected = ["original"]
@@ -2175,34 +2196,79 @@ static int scheduled_flock(int fd, int operation)
                 pids.append(self.run_resource_edit(label, mode, hold=index == 0))
                 expected.append(label)
 
-            # Completion is logged before cp runs. A later response proves
-            # the daemon has returned from its synchronous backup and waitpid.
             self.wait_for(lambda: f"Finished Process ID : {pids[-1]}\n" in self.log.read_text())
-            self.reject_resource_probe()
-            self.assertTrue(self.process_alive(self.daemon))
-            self.assertEqual(children.read_text().strip(), "")
-            self.assertEqual(descriptors(), original_fds)
-            self.assertFalse(list(self.root.glob("temp??????")))
-            self.assertFalse(list(self.log.parent.glob(".ssu_log.*")))
+            samples.append(self.sample_idle_daemon())
             records = self.log.read_text()
             self.assertEqual(re.findall(r"Requested Process ID : (\d+),", records), pids)
             self.assertEqual(re.findall(r"Finished Process ID : (\d+)", records), pids)
             self.assertEqual(self.target.read_text().splitlines(), expected)
-            self.assertEqual(other.read_text(), "other\n")
             self.assertTrue(any(p.name.startswith("[") and p.read_bytes() == self.log.read_bytes()
                                 for p in self.log.parent.iterdir()))
-            rollup = (proc / "smaps_rollup").read_text()
-            samples.append(int(re.search(r"^Rss:\s+(\d+) kB$", rollup, re.M).group(1)))
 
         # Allow for initial library and allocator caches. Compare every
         # later checkpoint to the high point of the first four batches.
         warm = max(samples[:4])
         growth = max(samples) - warm
         print(f"\nResource check: edits={len(pids)} rejects={len(pids)} "
-              f"checkpoints={len(samples)} fds={len(original_fds)} children=0 "
+              f"checkpoints={len(samples)} fds={len(self.original_fds)} children=0 "
               f"rss_kib={samples} growth_kib={growth} seconds={time.monotonic()-started:.1f}",
               flush=True)
         self.assertLessEqual(growth, 8192 if sanitized else 1024, samples)
+
+    def test_daemon_queue_soak(self):
+        # Run a short regression by default. Longer runs exercise the same
+        # daemon at roughly one full queue per second, including a final drain.
+        duration = int(os.environ.get("TEST_SOAK_SECONDS", "0"))
+        self.assertGreaterEqual(duration, 0)
+        self.start_resource_server(2)
+        started = time.monotonic()
+        previous = self.log.read_bytes()
+        expected = ["original"]
+        samples = []
+        for batch in range(max(8, duration + 1)):
+            if duration:
+                time.sleep(max(0, started + batch - time.monotonic()))
+            labels = [f"q{batch}-{i}" for i in range(3)]
+            with ExitStack() as stack:
+                edits = [self.start_resource_edit(stack, labels[0], "-w", True)]
+                self.wait_for(lambda: self.started(labels[0]))
+                for label in labels[1:]:
+                    client, master = self.start_resource_edit(stack, label, "-w", False)
+                    edits.append((client, master))
+                    # Wait for actual admission before submitting the next PID.
+                    notice = f"Requested Process ID : {client.pid},".encode()
+                    self.wait_for(lambda: notice in self.log.read_bytes()[len(previous):])
+                self.reject_resource_probe()
+                self.assertFalse(any(self.started(label) for label in labels[1:]))
+                self.release(labels[0])
+                pids = [self.finish_resource_edit(client, master, label, "-w")
+                        for (client, master), label in zip(edits, labels)]
+            (self.root / ("gate-" + labels[0])).unlink()
+            done = f"Finished Process ID : {pids[-1]}\n".encode()
+            self.wait_for(lambda: self.log.read_bytes().endswith(done))
+            samples.append(self.sample_idle_daemon())
+
+            records = self.log.read_bytes()
+            self.assertTrue(records.startswith(previous))
+            events = re.findall(rb"(Requested|Finished) Process ID : (\d+)", records[len(previous):])
+            self.assertEqual(events, [(event, pid.encode())
+                                      for event in (b"Requested", b"Finished") for pid in pids])
+            previous = records
+            expected.extend(labels)
+            self.assertEqual(self.target.read_text().splitlines(), expected)
+            latest = max(p for p in self.log.parent.iterdir() if p.name.startswith("["))
+            self.assertEqual(latest.read_bytes(), records)
+
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, duration)
+        warm = max(samples[:4])
+        growth = max(samples) - warm
+        count = len(samples)
+        print(f"Queue soak: seconds={elapsed:.1f} batches={count} edits={3 * count} "
+              f"rejects={2 * count} fds={len(self.original_fds)} children=0 "
+              f"warm_kib={warm} peak_kib={max(samples)} final_kib={samples[-1]} "
+              f"growth_kib={growth} rss_every_300_batches_kib={samples[::300]}", flush=True)
+        self.assertLessEqual(growth, 8192 if os.environ.get("TEST_SANITIZE") == "true" else 1024)
 
     def test_default_wait_has_no_thirty_second_limit(self):
         self.start_server()
